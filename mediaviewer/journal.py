@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import math
 import sqlite3
 import time
 from contextlib import contextmanager
@@ -34,7 +35,7 @@ CREATE TABLE IF NOT EXISTS cleanups(
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS phone_deletions(
   id INTEGER PRIMARY KEY, at REAL, finished REAL, device TEXT, path TEXT,
-  sha1 TEXT, status TEXT NOT NULL, error TEXT
+  sha1 TEXT, status TEXT NOT NULL, error TEXT, size INTEGER
 );
 CREATE TABLE IF NOT EXISTS ios_deletion_receipts(
   token TEXT NOT NULL, capture INTEGER NOT NULL, PRIMARY KEY(token, capture)
@@ -46,6 +47,24 @@ CREATE INDEX IF NOT EXISTS ix_ios_deletion_finished ON phone_deletions(finished)
 FIELDS = ("name", "path", "source", "kind", "size", "sha1", "ts", "ts_source", "model", "width", "height",
           "duration", "phash", "dhash", "thumb")
 
+# Older QR receipts contain the confirmed SHA-1, which also identifies the size in the folder journal.
+CLEANUP_SIZES = """
+WITH qr_files AS (
+    SELECT c.id, COALESCE(p.size, (
+        SELECT CASE WHEN MIN(d.size) = MAX(d.size) THEN MIN(d.size) END
+        FROM deleted d WHERE d.sha1 = p.sha1 AND d.source = c.source AND d.size > 0
+    )) AS size
+    FROM cleanups c JOIN phone_deletions p ON p.finished = c.at AND p.status = 'ios_recently_deleted'
+    WHERE c.what = 'ios_photos'
+), qr_sizes AS (
+    SELECT id, SUM(size) AS bytes, COUNT(size) AS measured FROM qr_files GROUP BY id
+), cleanup_sizes AS (
+    SELECT c.at, c.source, c.what, c.device, c.files, COALESCE(q.bytes, c.bytes) AS bytes, c.estimated,
+           CASE WHEN c.what = 'ios_photos' THEN c.files - COALESCE(q.measured, 0) ELSE 0 END AS unknown_size_files
+    FROM cleanups c LEFT JOIN qr_sizes q ON q.id = c.id
+)
+"""
+
 
 class Journal:
     def __init__(self, path: Path):
@@ -53,6 +72,10 @@ class Journal:
         path.parent.mkdir(parents=True, exist_ok=True)
         with self.connect() as c:
             c.executescript(SCHEMA)
+            if not any(row['name'] == 'size' for row in c.execute('PRAGMA table_info(phone_deletions)')):
+                c.execute('BEGIN IMMEDIATE')
+                if not any(row['name'] == 'size' for row in c.execute('PRAGMA table_info(phone_deletions)')):
+                    c.execute('ALTER TABLE phone_deletions ADD COLUMN size INTEGER')
             self._backfill(c)
 
     @contextmanager
@@ -93,12 +116,15 @@ class Journal:
 
     def stats(self, source: str | None) -> dict:
         with self.connect() as c:
+            c.execute('BEGIN')
             totals = [dict(r) for r in c.execute(
-                """SELECT source, what, SUM(files) AS files, SUM(bytes) AS bytes, COUNT(*) AS sessions,
+                CLEANUP_SIZES + """SELECT source, what, SUM(files) AS files, SUM(bytes) AS bytes, COUNT(*) AS sessions,
+                          SUM(unknown_size_files) AS unknown_size_files,
                           MIN(at) AS first, MAX(at) AS last, MAX(estimated) AS estimated
-                   FROM cleanups GROUP BY source, what ORDER BY MAX(at) DESC""")]
+                   FROM cleanup_sizes GROUP BY source, what ORDER BY MAX(at) DESC""")]
             history = [dict(r) for r in c.execute(
-                "SELECT at, what, device, files, bytes, estimated FROM cleanups WHERE source=? ORDER BY at DESC LIMIT 100",
+                CLEANUP_SIZES + """SELECT at, what, device, files, bytes, estimated, unknown_size_files
+                   FROM cleanup_sizes WHERE source=? ORDER BY at DESC LIMIT 100""",
                 (source,))] if source else []
         return {"totals": totals, "history": history}
 
@@ -128,20 +154,31 @@ class Journal:
                 WHERE cleanup.source = ? AND cleanup.what = 'ios_photos' AND p.status = 'ios_recently_deleted'
             ''', (source,))]
 
-    def record_ios_deletion(self, source, token, items):
+    def last_ios_cleanup(self, source):
+        with self.connect() as c:
+            return c.execute("SELECT MAX(at) FROM cleanups WHERE source=? AND what='ios_photos'", (source,)).fetchone()[0]
+
+    def record_ios_deletion(self, source, token, items, *, sizes=None):
         """Record each verified Photos asset at most once for this QR list."""
-        now = time.time()
+        sizes = sizes or {}
         with self.connect() as c:
             recorded = []
             for capture, name, digest in items:
                 inserted = c.execute('INSERT OR IGNORE INTO ios_deletion_receipts VALUES (?, ?)', (token, capture))
                 if inserted.rowcount:
-                    recorded.append((now, now, name, digest))
+                    recorded.append((name, digest, sizes.get(digest)))
             if recorded:
-                c.executemany('''INSERT INTO phone_deletions(at, finished, device, path, sha1, status)
-                                 VALUES (?, ?, 'iPhone / Фото', ?, ?, 'ios_recently_deleted')''', recorded)
+                # The shared timestamp identifies the receipt's cleanup in the journal.
+                now = time.time()
+                last = c.execute("SELECT MAX(at) FROM cleanups WHERE what='ios_photos'").fetchone()[0]
+                if last is not None and last >= now:
+                    now = math.nextafter(last, math.inf)
+                c.executemany('''INSERT INTO phone_deletions(at, finished, device, path, sha1, status, size)
+                                 VALUES (?, ?, 'iPhone / Фото', ?, ?, 'ios_recently_deleted', ?)''',
+                              [(now, now, *row) for row in recorded])
                 c.execute('''INSERT INTO cleanups(at, source, what, device, files, bytes)
-                             VALUES (?, ?, 'ios_photos', 'iPhone / Фото', ?, 0)''', (now, source, len(recorded)))
+                             VALUES (?, ?, 'ios_photos', 'iPhone / Фото', ?, ?)''',
+                          (now, source, len(recorded), sum(row[-1] or 0 for row in recorded)))
         return len(items)
 
     def fingerprints(self, *, latest_source: str | None = None) -> list[dict]:

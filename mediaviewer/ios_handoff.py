@@ -212,10 +212,12 @@ border-radius:12px;text-decoration:none;font-weight:600}} p,li{{line-height:1.55
                 raise ValueError('Формат отчёта не распознан')
             digests = value[1:-1].split('|')
             targets = [entry.allowed[digest] for digest in digests if digest in entry.allowed]
-            if len(targets) != len(digests) or len({idx for idx, _ in targets}) != len(digests):
+            if len(targets) != len(digests) or len({idx for idx, _, _ in targets}) != len(digests):
                 raise ValueError('Отчёт содержит неизвестные или повторяющиеся снимки')
+            items = [(idx, name, digest) for (idx, name, _), digest in zip(targets, digests)]
+            sizes = {digest: size for (_, _, size), digest in zip(targets, digests) if size is not None}
             count = self.server.journal.record_ios_deletion(
-                entry.source, path[2], [(idx, name, digest) for (idx, name), digest in zip(targets, digests)])
+                entry.source, path[2], items, sizes=sizes)
         except ValueError as e:
             return self._respond(json.dumps({'error': str(e)}, ensure_ascii=False).encode(), 'application/json', 409)
         self._respond(json.dumps({'recorded': count}).encode(), 'application/json')
@@ -344,7 +346,8 @@ class _HandoffServer(ThreadingHTTPServer):
         key = secrets.token_urlsafe(24)
         now = time.monotonic()
         captures = (capture for window in manifest.get('windows', []) for capture in window.get('captures', []))
-        allowed = ({digest: (i, capture['filenames'][0]) for i, capture in enumerate(captures) for digest in capture['sha1']}
+        allowed = ({digest: (i, capture['filenames'][0], capture.get('size') if len(capture['sha1']) == 1 else None)
+                    for i, capture in enumerate(captures) for digest in capture['sha1']}
                    if source else {})
         shortcut, shortcut_name = self.shortcut, SHORTCUT_NAME
         basket_targets = {}

@@ -112,7 +112,8 @@ class IOSCheckManifestTests(unittest.TestCase):
             self.assertEqual(result['format'], 'mediaviewer-ios-basket-v2')
             self.assertEqual(result['windows'], [{
                 'from': '2026-03-01T07:01:00Z', 'to': '2026-03-01T15:01:00Z', 'kind': 'image',
-                'captures': [{'filenames': ['renamed-1.png'], 'sha1': [expected_sha1]}],
+                'captures': [{'filenames': ['renamed-1.png'], 'sha1': [expected_sha1],
+                              'size': (root / 'renamed-1.png').stat().st_size}],
             }])
             self.assertEqual(result['search'][0]['digests'], expected_sha1)
             self.assertEqual(len(result['search'][0]['stages']), 4)

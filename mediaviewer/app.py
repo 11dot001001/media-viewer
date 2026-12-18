@@ -207,6 +207,7 @@ class TrashIOSHandoffReq(BaseModel):
 class IOSCapture(BaseModel):
     filenames: list[Annotated[str, Field(min_length=1)]] = Field(min_length=1)
     sha1: list[Annotated[str, Field(pattern=r'^[0-9a-f]{40}$')]] = Field(min_length=1)
+    size: int | None = Field(default=None, ge=0, le=2**63 - 1)
 
 
 class IOSWindow(BaseModel):
@@ -665,7 +666,7 @@ def trash_selection():
 def trash_ios_deleted():
     library = lib()
     ids = library.trash_ios_deleted_ids() if library.kind == 'folder' else []
-    return {'source': str(library.root), 'ids': ids}
+    return {'source': str(library.root), 'ids': ids, 'latest': library.journal.last_ios_cleanup(library.title)}
 
 
 @app.post("/api/trash/empty")

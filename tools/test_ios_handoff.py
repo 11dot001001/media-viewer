@@ -1,6 +1,7 @@
 """Exercise the QR handoff using an isolated loopback listener."""
 
 import json
+import sqlite3
 import tempfile
 import threading
 import unittest
@@ -219,12 +220,13 @@ class IOSHandoffTests(unittest.TestCase):
         source = 'Photo library'
         first, edit, second, unrelated = (letter * 40 for letter in 'abcd')
         manifest = {'windows': [{'captures': [
-            {'filenames': ['IMG_1.HEIC', 'IMG_E1.HEIC'], 'sha1': [first, edit]},
-            {'filenames': ['IMG_2.HEIC'], 'sha1': [second]},
+            {'filenames': ['IMG_1.HEIC', 'IMG_E1.HEIC'], 'sha1': [first, edit], 'size': 1000},
+            {'filenames': ['IMG_2.HEIC'], 'sha1': [second], 'size': 2048},
         ]}]}
         with tempfile.TemporaryDirectory() as folder:
             journal = Journal(Path(folder) / 'journal.db')
             journal.record_cleanup(source, 'phone', 3, 1024, 'USB')
+            journal.record([{'source': source, 'name': 'IMG_E1.HEIC', 'sha1': edit, 'size': 512}])
             with ios_handoff._HandoffServer('127.0.0.1', Path('unused'), journal) as server:
                 thread = threading.Thread(target=server.serve_forever, daemon=True)
                 thread.start()
@@ -277,10 +279,34 @@ class IOSHandoffTests(unittest.TestCase):
             self.assertEqual([('IMG_2.HEIC', second), ('IMG_1.HEIC', edit)],
                              [(row['path'], row['sha1']) for row in journal.phone_history()])
             self.assertTrue(all(row['status'] == 'ios_recently_deleted' for row in journal.phone_history()))
-            by_type = {row['what']: row for row in journal.stats(source)['totals']}
-            self.assertEqual((2, 0, 2), tuple(by_type['ios_photos'][key] for key in ('files', 'bytes', 'sessions')))
+            self.assertEqual([2048, None], [row['size'] for row in journal.phone_history()])
+            stats = journal.stats(source)
+            by_type = {row['what']: row for row in stats['totals']}
+            self.assertEqual((2, 2560, 2, 0), tuple(by_type['ios_photos'][key]
+                             for key in ('files', 'bytes', 'sessions', 'unknown_size_files')))
+            self.assertEqual([512, 2048], sorted(row['bytes'] for row in stats['history'] if row['what'] == 'ios_photos'))
             self.assertEqual((3, 1024), tuple(by_type['phone'][key] for key in ('files', 'bytes')))
             self.assertEqual(source, by_type['ios_photos']['source'])
+
+    def test_old_qr_receipts_recover_sizes_by_digest_in_the_same_folder(self):
+        source = 'Photo library'
+        first, second = 'a' * 40, 'b' * 40
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'journal.db'
+            with closing(sqlite3.connect(path)) as c:
+                c.execute('''CREATE TABLE phone_deletions(id INTEGER PRIMARY KEY, at REAL, finished REAL,
+                             device TEXT, path TEXT, sha1 TEXT, status TEXT NOT NULL, error TEXT)''')
+            journal = Journal(path)
+            journal.record_ios_deletion(source, 'old-qr', [(0, 'old-name.JPG', first), (1, 'same-name.JPG', second)])
+            journal.record([{'source': source, 'name': 'renamed.JPG', 'sha1': first, 'size': 2048},
+                            {'source': source, 'name': 'same-name.JPG', 'sha1': first, 'size': 2048},
+                            {'source': 'Another folder', 'name': 'same-name.JPG', 'sha1': second, 'size': 8192}])
+            history = journal.stats(source)['history']
+            self.assertEqual(1, len(history))
+            self.assertEqual((2, 2048, 1), tuple(history[0][key] for key in ('files', 'bytes', 'unknown_size_files')))
+            journal.record([{'source': source, 'name': 'different-name.JPG', 'sha1': second, 'size': 8192}])
+            self.assertEqual(10240, journal.stats(source)['history'][0]['bytes'])
+            self.assertEqual(0, journal.stats(source)['history'][0]['unknown_size_files'])
 
     def test_basket_badge_matches_receipt_source_and_current_file_contents(self):
         with tempfile.TemporaryDirectory() as folder:

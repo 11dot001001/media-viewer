@@ -115,7 +115,7 @@ def ios_trash_manifest(library, ids, *, include_sizes=False, compact=False):
             raise RuntimeError(f'Файл изменился во время чтения: {name}. Повторите операцию')
         day = None if ts is None else dt.date(1970, 1, 1) + dt.timedelta(seconds=ts)
         if digest not in captures or (captures[digest][1] is None and day is not None):
-            captures[digest] = ({'filenames': [name], 'sha1': [digest]}, day)
+            captures[digest] = ({'filenames': [name], 'sha1': [digest], 'size': before.st_size}, day)
         if include_sizes:
             exact_sizes.add(before.st_size)
         if compact:

@@ -23,15 +23,15 @@ test('marks only basket items confirmed by an iPhone receipt', async () => {
   const phonePoll = source.slice(source.indexOf('let iosDeletedTimer ='), source.indexOf('function renderTrash('));
   const tile = source.slice(source.indexOf('function isIOSFavorite('), source.indexOf('function daysHTML('));
   const items = [{ id: 21, st: 2, ph: 'old USB result' }, { id: 23, st: 2 }];
-  let rendered = 0;
+  let rendered = 0, refreshedStats = 0, latest = 10;
   const context = vm.createContext({
     S: { root: 'photos', view: 'trash', source: { kind: 'folder' }, items, selected: new Set(),
       iosDeleted: { source: null, ids: new Set() } },
     api: async url => {
       assert.equal(url, '/api/trash/ios-deleted');
-      return { source: 'photos', ids: [21] };
+      return { source: 'photos', ids: [21], latest };
     },
-    renderTrash() { rendered++; }, loadStats() {}, setTimeout: () => 1,
+    renderTrash() { rendered++; }, loadStats() { refreshedStats++; }, setTimeout: () => 1,
     fileName: () => 'IMG.HEIC', thumbUrl: () => '/thumb', phoneThumbUrl: () => '/phone-thumb',
     fmtSize: String, esc: String, PHONE_ICON: '',
   });
@@ -41,8 +41,34 @@ test('marks only basket items confirmed by an iPhone receipt', async () => {
   assert.match(vm.runInContext('tileHTML(S.items[0])', context), /Удалено с iPhone/);
   assert.doesNotMatch(vm.runInContext('tileHTML(S.items[0])', context), /Есть на телефоне/);
   assert.doesNotMatch(vm.runInContext('tileHTML(S.items[1])', context), /Удалено с iPhone/);
+  latest = 20;
+  await vm.runInContext('refreshTrashIOSDeletions()', context);
+  assert.equal(refreshedStats, 2);
+  assert.equal(rendered, 1);
   vm.runInContext("S.root = 'other photos'", context);
   assert.doesNotMatch(vm.runInContext('tileHTML(S.items[0])', context), /Удалено с iPhone/);
+});
+
+test('adds confirmed QR bytes to phone totals and shows them in cleanup history', async () => {
+  const statistics = source.slice(source.indexOf('function statTotals('), source.indexOf('let findTimer ='));
+  const stats = { source: 'photos', totals: [
+    { source: 'photos', what: 'phone', bytes: 1000, files: 10 },
+    { source: 'photos', what: 'ios_photos', bytes: 400, files: 3, sessions: 1, unknown_size_files: 0 },
+  ], history: [{ what: 'ios_photos', bytes: 400, files: 3, at: 1, unknown_size_files: 0 }] };
+  let modal;
+  const context = vm.createContext({
+    S: { stats, source: { kind: 'folder' } }, fmtSize: bytes => `${bytes} Б`, plural: (n, item) => `${n} ${item}`,
+    loadStats() {}, confirmModal: (_title, html) => { modal = html; }, esc: String,
+  });
+  vm.runInContext(statistics, context);
+  const card = vm.runInContext('statsCardHTML()', context);
+  assert.match(card, /Освобождено на телефоне<\/div><div class="stat-v">1400 Б/);
+  assert.match(card, /13 объект · 400 Б по QR/);
+  await vm.runInContext('statsModal()', context);
+  assert.match(modal, /<td>1400 Б<\/td><td>13<\/td>/);
+  assert.match(modal, /iPhone → «Удалены недавно»<\/td>\s*<td>400 Б<\/td>/);
+  stats.totals[1].unknown_size_files = 1;
+  assert.match(vm.runInContext('statsCardHTML()', context), /≥ 1400 Б/);
 });
 
 test('puts Favorites in the phone menu and displays hearts only in the matching library', () => {

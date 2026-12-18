@@ -1051,7 +1051,7 @@ function renderDups() {
 
 let iosDeletedTimer = null;
 
-const shouldPollIOSDeletions = () => S.view === 'trash' && S.source?.kind === 'folder' && S.items.some(i => i.st === 2);
+const shouldPollIOSDeletions = () => S.view === 'trash' && S.source?.kind === 'folder';
 
 async function refreshTrashIOSDeletions() {
   if (!shouldPollIOSDeletions()) {
@@ -1063,9 +1063,10 @@ async function refreshTrashIOSDeletions() {
     const data = await api('/api/trash/ios-deleted');
     if (S.view === 'trash' && S.root === source && data.source === source) {
       const previous = S.iosDeleted;
-      if (previous.source !== source || previous.ids.size !== data.ids.length || data.ids.some(id => !previous.ids.has(id))) {
-        S.iosDeleted = { source, ids: new Set(data.ids) };
-        renderTrash();
+      const badgesChanged = previous.source !== source || previous.ids.size !== data.ids.length || data.ids.some(id => !previous.ids.has(id));
+      if (badgesChanged || previous.latest !== data.latest) {
+        S.iosDeleted = { source, ids: new Set(data.ids), latest: data.latest };
+        if (badgesChanged) renderTrash();
         loadStats();
       }
     }
@@ -2063,8 +2064,24 @@ async function loadStats() {
 
 function statTotals(source) {
   const rows = (S.stats?.totals || []).filter(t => t.source === source);
-  return { cloud: rows.find(t => t.what === 'cloud'), phone: rows.find(t => t.what === 'phone'),
+  return { cloud: rows.find(t => t.what === 'cloud'), phone: phoneCleanupTotals(rows),
     ios: rows.find(t => t.what === 'ios_photos') };
+}
+
+function phoneCleanupTotals(rows) {
+  const phone = rows.filter(t => t.what === 'phone' || t.what === 'ios_photos');
+  if (!phone.length) return null;
+  return phone.reduce((total, row) => ({
+    bytes: total.bytes + (row.bytes || 0),
+    files: total.files + row.files,
+    unknown_size_files: total.unknown_size_files + (row.unknown_size_files || 0),
+  }), { bytes: 0, files: 0, unknown_size_files: 0 });
+}
+
+function phoneCleanupSize(total) {
+  if (!total) return '—';
+  if (!total.unknown_size_files) return fmtSize(total.bytes);
+  return total.bytes ? `≥ ${fmtSize(total.bytes)}` : '—';
 }
 
 const approx = t => (t?.estimated ? '≈ ' : '');
@@ -2081,7 +2098,9 @@ function statsCardHTML() {
   const parts = [];
   if (cloud) parts.push(block(S.source?.kind === 'folder' ? 'Освобождено в папке' : 'Освобождено', approx(cloud) + fmtSize(cloud.bytes),
     `${plural(cloud.files, 'файл', 'файла', 'файлов')} · ${plural(cloud.sessions, 'очистка', 'очистки', 'очисток')}`));
-  if (phone) parts.push(block('Освобождено на телефоне', fmtSize(phone.bytes), `${plural(phone.files, 'файл', 'файла', 'файлов')}`));
+  if (phone) parts.push(block('Освобождено на телефоне', phoneCleanupSize(phone),
+    (ios ? plural(phone.files, 'объект', 'объекта', 'объектов') : plural(phone.files, 'файл', 'файла', 'файлов'))
+      + (ios?.bytes ? ` · ${phoneCleanupSize(ios)} по QR` : '')));
   if (ios) parts.push(block('Перемещено в «Удалены недавно»', plural(ios.files, 'объект', 'объекта', 'объектов'),
     `${plural(ios.sessions, 'очистка', 'очистки', 'очисток')}`));
   if (cloud && st.folder_size != null) {
@@ -2106,20 +2125,23 @@ async function statsModal() {
     const name = src.split(/[\\/]/).filter(Boolean).pop() || src;
     return `<tr${src === st.source ? ' class="cur"' : ''}><td title="${esc(src)}">${esc(name)}</td>
       <td>${cloud ? approx(cloud) + fmtSize(cloud.bytes) : '—'}</td><td>${cloud ? cloud.files : '—'}</td>
-      <td>${phone ? fmtSize(phone.bytes) : '—'}</td><td>${phone ? phone.files : '—'}</td><td>${ios ? ios.files : '—'}</td></tr>`;
+      <td>${phoneCleanupSize(phone)}</td><td>${phone ? phone.files : '—'}</td><td>${ios ? ios.files : '—'}</td></tr>`;
   }).join('');
   const sum = (what, key) => st.totals.filter(t => t.what === what).reduce((a, t) => a + (t[key] || 0), 0);
+  const allPhone = phoneCleanupTotals(st.totals);
   const hist = st.history.map(h => `<tr><td>${fdt(h.at)}</td><td>${h.what === 'ios_photos' ? 'iPhone → «Удалены недавно»'
     : h.what === 'phone' ? 'телефон' + (h.device ? ` «${esc(h.device)}»` : '') : 'папка'}</td>
-      <td>${h.what === 'ios_photos' ? '—' : (h.estimated ? '≈ ' : '') + fmtSize(h.bytes)}</td><td>${h.files}</td></tr>`).join('');
+      <td>${h.what === 'ios_photos' ? phoneCleanupSize(h) : approx(h) + fmtSize(h.bytes)}</td><td>${h.files}</td></tr>`).join('');
   const html = `
-    <table class="stats-table"><thead><tr><th>Папка</th><th>Освобождено</th><th>Файлов</th><th>С телефона</th><th>Файлов</th><th>«Удалены недавно» iPhone</th></tr></thead>
+    <table class="stats-table"><thead><tr><th>Папка</th><th>Освобождено</th><th>Файлов</th><th>С телефона</th><th>Объектов</th><th>«Удалены недавно» iPhone</th></tr></thead>
       <tbody>${folders}</tbody>
       <tfoot><tr><td>Всего</td><td>${fmtSize(sum('cloud', 'bytes'))}</td><td>${sum('cloud', 'files')}</td>
-        <td>${fmtSize(sum('phone', 'bytes'))}</td><td>${sum('phone', 'files')}</td><td>${sum('ios_photos', 'files')}</td></tr></tfoot></table>
+        <td>${phoneCleanupSize(allPhone)}</td><td>${allPhone?.files || 0}</td><td>${sum('ios_photos', 'files')}</td></tr></tfoot></table>
     ${hist ? `<h4 class="stats-h">История очисток: ${esc((st.source || '').split(/[\\/]/).filter(Boolean).pop() || '')}</h4>
       <div class="stats-hist"><table class="stats-table"><thead><tr><th>Когда</th><th>Откуда</th><th>Освобождено</th><th>Файлов</th></tr></thead><tbody>${hist}</tbody></table></div>` : ''}
-    ${st.totals.some(t => t.estimated) ? '<p class="note">≈ — восстановлено из журнала удалений: без парных RAW и Live-видео, удаления с телефона тогда не учитывались.</p>' : ''}`;
+    ${st.totals.some(t => t.estimated) ? '<p class="note">≈ — восстановлено из журнала удалений: без парных RAW и Live-видео, удаления с телефона тогда не учитывались.</p>' : ''}
+    ${st.totals.some(t => t.what === 'ios_photos') ? '<p class="note">Объём по QR учитывается при переносе объектов в «Удалены недавно».</p>' : ''}
+    ${allPhone?.unknown_size_files ? '<p class="note">≥ — у части объектов по QR размер не сохранился.</p>' : ''}`;
   await confirmModal('Статистика очисток', html, 'Закрыть', false, false);
 }
 
