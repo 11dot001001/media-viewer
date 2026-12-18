@@ -206,6 +206,14 @@ class WpdDevice:
             raise RuntimeError('Несколько файлов с одинаковым именем — проверка невозможна')
         return matches[0] if matches else (None, None)
 
+    def _deletion_connection(self, previous=None):
+        from . import wpd
+
+        c = previous.reopen() if previous is not None else wpd.Connection(self.device_id)
+        if not self.serial or c.device_info().get('serial') != self.serial:
+            raise RuntimeError('Устройство изменилось или его серийный номер недоступен; повторите поиск')
+        return c
+
     def _delete_one(self, c, rel, expected):
         if self.broken:
             return 'предыдущая операция не подтверждена — не тронут'
@@ -235,7 +243,7 @@ class WpdDevice:
             # No cached object ID is used for the deletion or its confirmation.
             sent = True
             c.delete([oid])
-            after, _ = self._verified_path(c, rel)
+            after, _ = self._verified_path(self._deletion_connection(c), rel)
             if after is not None:
                 self.broken = True
                 return 'удаление не подтверждено: файл всё ещё находится на телефоне'
@@ -246,25 +254,20 @@ class WpdDevice:
             return (('удаление не подтверждено' if sent else 'ошибка проверки — не тронут') + f': {e}')
 
     def delete(self, rels: list[str], hashes: dict[str, str] | None = None) -> dict[str, str | None]:
-        """Success requires a complete fresh listing without the target; errors stop the batch."""
-        from . import wpd
+        """Confirm absence of each explicitly selected path with a fresh connection."""
         res = {}
         with PHONE_IO_LOCK, self._lock:
-            try:
-                c = wpd.Connection(self.device_id) if not self.broken else None
-                if c and (not self.serial or c.device_info().get('serial') != self.serial):
-                    raise RuntimeError('Устройство изменилось или его серийный номер недоступен; повторите поиск')
-            except Exception as e:
-                c = None
-                self.broken = True
-                connection_error = str(e)
-            else:
-                connection_error = None
             for rel in rels:
                 expected = (hashes or {}).get(rel)
                 journal = getattr(self, 'journal', None)
                 audit_id = journal.begin_phone_delete(self.name, rel, expected) if journal else None
-                err = ('ошибка подключения — не тронут: ' + connection_error) if connection_error else self._delete_one(c, rel, expected)
+                try:
+                    c = self._deletion_connection() if not self.broken else None
+                except Exception as e:
+                    self.broken = True
+                    err = f'Ошибка подключения — файл не тронут. {e}'
+                else:
+                    err = self._delete_one(c, rel, expected)
                 res[rel] = err
                 if journal:
                     journal.finish_phone_delete(audit_id, err)
@@ -285,27 +288,6 @@ def list_with_cache(device, db_path: Path, progress=None, folder_filter=None) ->
         c.execute("DROP TABLE IF EXISTS objcache")
     first = True
     return device.list_files((lambda n, total: progress(n, total, first)) if progress else None, None, folder_filter)
-
-
-def companions(rel: str, all_rels) -> list[str]:
-    """Файлы на телефоне, которые удаляются вместе со снимком: Live-видео, правки (.AAE, IMG_E…)."""
-    folder, name = rel.rsplit("/", 1)
-    m = re.match(r"(?i)img_([eo]?)(\d+)\.", name)
-    if not m:
-        return []
-    edited, num = bool(m.group(1)), m.group(2)  # в облако попала правленая версия — оригинал тоже лишний
-    out = []
-    for r in all_rels:
-        if r == rel or not r.startswith(folder + "/"):
-            continue
-        n = r.rsplit("/", 1)[1]
-        mm = re.match(r"(?i)img_([eo]?)(\d+)\.(\w+)$", n)
-        if not mm or mm.group(2) != num:
-            continue
-        ext = mm.group(3).lower()
-        if edited or ext in ("aae", "mov") or mm.group(1):  # Live-видео, файл правок, правленая копия
-            out.append(r)
-    return out
 
 
 # ============================================================ библиотека телефона

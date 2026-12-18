@@ -5,9 +5,8 @@ import argparse
 import threading
 import webbrowser
 
-import uvicorn
-
 from . import app as app_module
+from .server import run_server
 
 
 def main() -> None:
@@ -31,7 +30,7 @@ def main() -> None:
     if not args.no_browser:
         threading.Timer(1.0, lambda: webbrowser.open(url)).start()
     print(f"Media Viewer: {url}")
-    uvicorn.run(app_module.app, host="127.0.0.1", port=args.port, log_level="warning")
+    run_server(app_module.app, args.port)
 
 
 if __name__ == "__main__":

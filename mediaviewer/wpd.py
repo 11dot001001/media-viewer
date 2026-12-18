@@ -77,6 +77,28 @@ def _union(pv):
     return getattr(pv, pv._fields_[4][0])
 
 
+def _check_delete_result(hr, results, expected):
+    # S_FALSE is a successful COM call, but signals at least one failed deletion.
+    if not results:
+        code = f'HRESULT {hr & 0xFFFFFFFF:08X}' if hr is not None else 'HRESULT отсутствует'
+        raise RuntimeError(f'Драйвер не вернул пофайловый результат удаления ({code})')
+    count = ctypes.c_ulong()
+    status = results._IPortableDevicePropVariantCollection__com_GetCount(ctypes.byref(count))
+    if status != 0 or count.value != expected:
+        raise RuntimeError('Драйвер вернул неполный пофайловый результат удаления')
+    for index in range(expected):
+        result = port.tag_inner_PROPVARIANT()
+        status = results._IPortableDevicePropVariantCollection__com_GetAt(index, ctypes.byref(result))
+        if status != 0 or result.vt != 10:  # VT_ERROR contains the object's HRESULT, including S_OK.
+            raise RuntimeError('Драйвер вернул неизвестный формат результата удаления')
+        code = _union(result).scode
+        if code != 0:
+            raise RuntimeError(f'Драйвер не подтвердил удаление файла {index + 1} (HRESULT {code & 0xFFFFFFFF:08X})')
+    if hr != 0:
+        code = f'HRESULT {hr & 0xFFFFFFFF:08X}' if hr is not None else 'HRESULT отсутствует'
+        raise RuntimeError(f'Общий результат удаления не подтверждён ({code})')
+
+
 def _ole_date(pv) -> float | None:
     """VT_DATE -> «настенное» время в секундах (как у EXIF в остальной программе)."""
     try:
@@ -144,6 +166,7 @@ class Connection:
 
     def __init__(self, device_id: str):
         comtypes.CoInitialize()
+        self.device_id = device_id
         client = comtypes.client.CreateObject(types.PortableDeviceValues, clsctx=CTX, interface=types.IPortableDeviceValues)
         self.dev = comtypes.client.CreateObject(port.PortableDevice, clsctx=CTX, interface=port.IPortableDevice)
         self.dev.Open(device_id, client)
@@ -154,6 +177,10 @@ class Connection:
             self.bulk = self.props.QueryInterface(IPortableDevicePropertiesBulk)
         except comtypes.COMError:
             self.bulk = None
+
+    def reopen(self):
+        self.dev.Close()
+        return type(self)(self.device_id)
 
     @staticmethod
     def _keys(pids, fmtid=_OBJ):
@@ -352,4 +379,6 @@ class Connection:
             _union(pv).pwszVal = oid
             coll.Add(pv)
         pcoll = coll.QueryInterface(port.IPortableDevicePropVariantCollection)
-        self.content._IPortableDeviceContent__com_Delete(0, pcoll, None)
+        results = ctypes.POINTER(port.IPortableDevicePropVariantCollection)()
+        hr = self.content._IPortableDeviceContent__com_Delete(0, pcoll, ctypes.byref(results))
+        _check_delete_result(hr, results, len(obj_ids))

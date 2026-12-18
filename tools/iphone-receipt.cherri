@@ -1,0 +1,7 @@
+if @canReport == 1 {
+    const receiptURL = replaceText('/manifest$', "/receipt", incoming, true, true)
+    const response = jsonRequest(receiptURL, "POST", {"sha1": "{@seenHashes}"})
+    const receipt = getDictionary(response)
+    const recorded = getValue(receipt, "recorded")
+    show("Media Viewer учёл перенос из «Фото»: {recorded} из {ready}.")
+}

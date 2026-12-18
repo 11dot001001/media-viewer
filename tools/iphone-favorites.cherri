@@ -1,0 +1,131 @@
+#define name Media Viewer - Favorites v5
+
+#include 'actions/crypto'
+#include 'actions/text'
+#include 'actions/web'
+
+action 'filter.photos' findFavoritePhotos(bool favorites: 'MediaViewerFavorites', text sort: 'WFContentItemSortProperty', text order: 'WFContentItemSortOrder')
+
+action 'properties.images' getFavoriteProperty(variable photo: 'WFInput', text property: 'WFContentItemPropertyName')
+
+const incoming = text("{ShortcutInput}")
+const isLAN = matchText('^http://(?:10(?:\.[0-9]{1,3}){3}|172\.(?:1[6-9]|2[0-9]|3[01])(?:\.[0-9]{1,3}){2}|192\.168(?:\.[0-9]{1,3}){2}):[1-9][0-9]{0,4}/iphone/[A-Za-z0-9_-]{32}/favorites$', incoming)
+if !isLAN {
+    show("Откройте QR «Избранное iPhone» в разделе «Телефон» в Media Viewer.")
+    stop()
+}
+const handoff = downloadURL(incoming)
+const manifest = getDictionary(handoff)
+const version = getValue(manifest, "format")
+const format = text("{version}")
+if format != "mediaviewer-ios-favorites-v1" {
+    show("Откройте новый QR «Избранное iPhone» в Media Viewer.")
+    stop()
+}
+
+nothing()
+const favorites = findFavoritePhotos(true, "Date Taken", "Oldest First")
+const total = count(favorites)
+const offsetValue = getValue(manifest, "offset")
+const offset = text("{offsetValue}")
+const started = jsonRequest(incoming, "POST", {"sha1": "", "sizes": "", "offset": "{offset}", "total": "{total}", "request": "schedule"})
+const startReceipt = getDictionary(started)
+const startStatusValue = getValue(startReceipt, "status")
+const startStatus = text("{startStatusValue}")
+if startStatus != "ok" {
+    const startError = getValue(startReceipt, "error")
+    show("Не удалось начать выгрузку. {startError}")
+    stop()
+}
+const runStateValue = getValue(startReceipt, "state")
+const runState = text("{runStateValue}")
+const skipped = getValue(manifest, "skipped")
+if runState == "done" {
+    show("Обработка «Избранного» завершена. Всего снимков: {total}. Пропущено: {skipped}.")
+    stop()
+}
+const anchorValue = getValue(manifest, "anchor")
+const anchorText = text("{anchorValue}")
+if anchorText != "0" {
+    const anchors = getNumbers(anchorValue)
+    @anchor = 1
+    @anchor = getListItem(anchors, 1)
+    const anchorPhoto = getListItem(favorites, @anchor)
+    const anchorHash = hash(anchorPhoto, "SHA1")
+    const anchorDigest = lowercase(anchorHash)
+    const expectedAnchorValue = getValue(manifest, "anchorSHA1")
+    const expectedAnchor = text("{expectedAnchorValue}")
+    if anchorDigest != expectedAnchor {
+        show("Список «Избранного» изменился. Откройте свежий QR.")
+        stop()
+    }
+}
+const skipSizesValue = getValue(manifest, "skipSizes")
+const skipSizes = text("{skipSizesValue}")
+const batches = getValue(startReceipt, "batches")
+for batch in batches {
+    const window = getDictionary(@batch)
+    const batchOffset = getValue(window, "offset")
+    const expected = getValue(window, "count")
+    const readResponse = jsonRequest(incoming, "POST", {"offset": "{batchOffset}", "count": "{expected}", "phase": "hash"})
+    const readReceipt = getDictionary(readResponse)
+    const readStatusValue = getValue(readReceipt, "status")
+    const readStatus = text("{readStatusValue}")
+    if readStatus != "ok" {
+        const readError = getValue(readReceipt, "error")
+        show("Не удалось открыть следующую пачку. {readError}")
+        stop()
+    }
+    const firstValue = getValue(window, "first")
+    const firstIndices = getNumbers(firstValue)
+    const lastValue = getValue(window, "last")
+    const lastIndices = getNumbers(lastValue)
+    @from = 1
+    @from = getListItem(firstIndices, 1)
+    @to = 1
+    @to = getListItem(lastIndices, 1)
+    const photos = getListItems(favorites, @from, @to)
+    @hashes = list()
+    for favorite in photos {
+        const digest = hash(@favorite, "SHA1")
+        rawAction("is.workflow.actions.appendvariable", {
+            "WFVariableName": "hashes",
+            "WFInput": "${digest}"
+        })
+    }
+    const hashed = count(@hashes)
+    const hashedText = text("{hashed}")
+    const expectedText = text("{expected}")
+    if hashedText != expectedText {
+        show("Не удалось рассчитать SHA‑1 для всей пачки.")
+        stop()
+    }
+    const joined = joinText(@hashes, "\n")
+    const hashText = lowercase(joined)
+    @sizes = ""
+    if skipSizes == "no" {
+        jsonRequest(incoming, "POST", {"offset": "{batchOffset}", "count": "{expected}", "phase": "sizes"})
+    }
+    for favoriteForSize in photos {
+        @sizeLine = "0"
+        if skipSizes == "no" {
+            const fileSize = getFavoriteProperty(@favoriteForSize, "File Size")
+            const bytes = replaceText('[ \u00a0\u202f]', "", "{fileSize.number}", true, true)
+            const exactSize = matchText('^[1-9][0-9]{0,15}$', bytes)
+            if exactSize {
+                @sizeLine = bytes
+            }
+        }
+        @sizes = "{@sizes}{@sizeLine}\n"
+    }
+    const response = jsonRequest(incoming, "POST", {"sha1": "{hashText}", "sizes": "{@sizes}", "offset": "{batchOffset}", "total": "{total}"})
+    const receipt = getDictionary(response)
+    const statusValue = getValue(receipt, "status")
+    const status = text("{statusValue}")
+    if status != "ok" {
+        const error = getValue(receipt, "error")
+        show("Не удалось сохранить отчёт. {error}")
+        stop()
+    }
+}
+show("Обработка «Избранного» завершена. Всего снимков: {total}. Пропущено: {skipped}. Совпадения будут отмечены сердечком.")

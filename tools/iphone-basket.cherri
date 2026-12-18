@@ -1,0 +1,189 @@
+#define name Media Viewer - Basket
+
+#include 'actions/calendar'
+#include 'actions/crypto'
+#include 'actions/math'
+#include 'actions/photos'
+#include 'actions/text'
+#include 'actions/web'
+
+action 'filter.photos' findBasketPhotos(variable start: 'MediaViewerStart', variable end: 'MediaViewerEnd', text mode: 'MediaViewerVideoMode')
+
+action 'properties.images' basketPhotoProperty(variable photo: 'WFInput', text property: 'WFContentItemPropertyName')
+
+const incoming = text("{ShortcutInput}")
+const isLAN = matchText('^http://(?:10(?:\.[0-9]{1,3}){3}|172\.(?:1[6-9]|2[0-9]|3[01])(?:\.[0-9]{1,3}){2}|192\.168(?:\.[0-9]{1,3}){2}):[1-9][0-9]{0,4}/iphone/[A-Za-z0-9_-]{32}/manifest$', incoming)
+if !isLAN {
+    show("Откройте QR из Корзины отбора в Media Viewer.")
+    stop()
+}
+const basketResponse = downloadURL(incoming)
+const manifest = getDictionary(basketResponse)
+const manifestFormatValue = getValue(manifest, "format")
+const manifestFormat = text("{manifestFormatValue}")
+if manifestFormat != "mediaviewer-ios-basket-v3" {
+    show("Откройте новый QR из Корзины отбора в Media Viewer.")
+    stop()
+}
+const matchURL = replaceText('/manifest$', "/basket-match", incoming, true, true)
+const groups = getValue(manifest, "groups")
+@seenHashes = "|"
+@verifiedPhotos = list()
+@approvedCount = 0
+@unknownCount = 0
+@ambiguousCount = 0
+@hashedCount = 0
+@report = "Сверка SHA-1\n"
+
+for entry in groups {
+    const group = getDictionary(@entry)
+    const groupID = getValue(group, "id")
+    const stages = getValue(group, "stages")
+    const fallbackStage = getValue(group, "fallback")
+    const mediaKindValue = getValue(group, "kind")
+    const mediaKind = text("{mediaKindValue}")
+    const targetValues = getValue(group, "targets")
+    const groupTargets = getDictionary(targetValues)
+    const firstSizes = getValue(group, "sizes")
+    @remainingSizes = text("{firstSizes}")
+    @candidatePhotos = list()
+    @candidateDigests = list()
+    @currentMatches = list()
+    @groupMissing = 0
+    @groupAmbiguous = 0
+    @measured = 0
+    @stageNumber = 0
+    for pass in stages {
+        @stageNumber = @stageNumber + 1
+        const stageText = text("{@stageNumber}")
+        const priorHashes = count(@candidateDigests)
+        @runStage = 1
+        if stageText == fallbackStage && priorHashes > 0 {
+            @runStage = 0
+        }
+        if @remainingSizes != "|" && @runStage == 1 {
+            jsonRequest(matchURL, "POST", {"group": "{groupID}", "stage": "{stageText}", "photos": "", "sha1": ""})
+            const stage = getDictionary(@pass)
+            const slices = getValue(stage, "slices")
+            @photosInStage = 0
+            for timeSlice in slices {
+                const bounds = getDictionary(@timeSlice)
+                const fromText = getValue(bounds, "from")
+                const toText = getValue(bounds, "to")
+                const starts = getDates(fromText)
+                const ends = getDates(toText)
+                const startCount = count(starts)
+                const endCount = count(ends)
+                @photos = list()
+                if startCount == 1 && endCount == 1 {
+                    const start = getListItem(starts, 1)
+                    const end = getListItem(ends, 1)
+                    if mediaKind == "video" {
+                        nothing()
+                        @photos = findBasketPhotos(start, end, "only")
+                    } else {
+                        nothing()
+                        @photos = findBasketPhotos(start, end, "exclude")
+                    }
+                }
+                const foundCount = count(@photos)
+                @photosInStage = @photosInStage + foundCount
+                for photo in @photos {
+                    const fileSize = basketPhotoProperty(@photo, "File Size")
+                    const byteText = replaceText('[ \u00a0\u202f]', "", "{fileSize.number}", true, true)
+                    const numericSize = matchText('^[1-9][0-9]*$', byteText)
+                    const sizeKey = text("|{byteText}|")
+                    if !numericSize || @remainingSizes contains sizeKey {
+                        const candidateHash = hash(@photo, "SHA1")
+                        const candidateDigest = lowercase(candidateHash)
+                        rawAction("is.workflow.actions.appendvariable", {
+                            "WFVariableName": "candidatePhotos",
+                            "WFInput": "${photo}"
+                        })
+                        rawAction("is.workflow.actions.appendvariable", {
+                            "WFVariableName": "candidateDigests",
+                            "WFInput": "${candidateDigest}"
+                        })
+                    }
+                }
+            }
+            @measured = count(@candidateDigests)
+            @hashText = ""
+            if @measured > 0 {
+                @hashText = joinText(@candidateDigests, "\n")
+            }
+            const matchedResponse = jsonRequest(matchURL, "POST", {"group": "{groupID}", "stage": "{stageText}", "photos": "{@photosInStage}", "sha1": "{@hashText}"})
+            const result = getDictionary(matchedResponse)
+            const statusValue = getValue(result, "status")
+            const matchStatus = text("{statusValue}")
+            if matchStatus != "ok" {
+                const matchError = getValue(result, "error")
+                show("Media Viewer не смог сверить список. {matchError}")
+                stop()
+            }
+            const remaining = getValue(result, "missingSizes")
+            @remainingSizes = text("{remaining}")
+            const matchCount = getValue(result, "matched")
+            const matchCountText = text("{matchCount}")
+            @currentMatches = list()
+            if matchCountText != "0" {
+                @currentMatches = getValue(result, "matches")
+            }
+            @groupMissing = getValue(result, "missing")
+            @groupAmbiguous = getValue(result, "ambiguous")
+        }
+    }
+    const candidateCount = count(@candidatePhotos)
+    if candidateCount != @measured {
+        show("Список объектов не прошёл контроль количества. Операция остановлена.")
+        stop()
+    }
+    @hashedCount = @hashedCount + @measured
+    @unknownCount = @unknownCount + @groupMissing
+    @ambiguousCount = @ambiguousCount + @groupAmbiguous
+    for match in @currentMatches {
+        const row = getDictionary(@match)
+        const idxText = getValue(row, "index")
+        const numbers = getNumbers(idxText)
+        @index = 1
+        @index = getListItem(numbers, 1)
+        const expected = getValue(row, "digest")
+        const digestAtIndex = getListItem(@candidateDigests, @index)
+        const digest = text("{digestAtIndex}")
+        const key = text("|{digest}|")
+        const targetSize = getValue(groupTargets, digest)
+        if !targetSize || digest != expected || @seenHashes contains key {
+            show("Список объектов не прошёл контроль SHA-1. Операция остановлена.")
+            stop()
+        }
+        const selected = getListItem(@candidatePhotos, @index)
+        rawAction("is.workflow.actions.appendvariable", {
+            "WFVariableName": "verifiedPhotos",
+            "WFInput": "${selected}"
+        })
+        @seenHashes = "{@seenHashes}{digest}|"
+        @approvedCount = @approvedCount + 1
+        const name = getValue(row, "name")
+        @report = "{@report}{name} · совпадение SHA-1\n"
+    }
+}
+
+const undated = getValue(manifest, "undated")
+const undatedCount = count(undated)
+const ready = count(@verifiedPhotos)
+if ready != @approvedCount {
+    show("Список объектов не прошёл контроль количества. Операция остановлена.")
+    stop()
+}
+const summary = text("Проверено по SHA-1: {@hashedCount}\nБез совпадений: {@unknownCount}\nС несколькими совпадениями: {@ambiguousCount}\nБез даты съёмки: {undatedCount}\n\n{@report}")
+if ready == 0 {
+    show("Нет однозначных совпадений SHA-1.\n\n{summary}")
+    stop()
+}
+const preview = text("К удалению из Фото: {ready}\n\n{summary}")
+quicklook(preview)
+confirm("Объектов к удалению: {ready}. Снимки будут перемещены в «Недавно удалённые».", "Удалить из медиатеки «Фото»?")
+deletePhotos(@verifiedPhotos)
+
+@canReport = 1
+#include 'iphone-receipt.cherri'

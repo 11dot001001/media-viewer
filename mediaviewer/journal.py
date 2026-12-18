@@ -26,8 +26,8 @@ CREATE TABLE IF NOT EXISTS cleanups(
   id INTEGER PRIMARY KEY,
   at REAL,
   source TEXT,          -- папка (или телефон в режиме «Телефон»), из корзины которой удаляли
-  what TEXT,            -- cloud — файлы папки, phone — файлы на телефоне
-  device TEXT,          -- имя телефона для what=phone
+  what TEXT,            -- cloud — файлы папки, phone — файлы на телефоне, ios_photos — объекты из «Фото»
+  device TEXT,          -- имя телефона для what=phone или what=ios_photos
   files INTEGER, bytes INTEGER,
   estimated INTEGER NOT NULL DEFAULT 0  -- восстановлено из журнала (без парных RAW/Live)
 );
@@ -36,6 +36,11 @@ CREATE TABLE IF NOT EXISTS phone_deletions(
   id INTEGER PRIMARY KEY, at REAL, finished REAL, device TEXT, path TEXT,
   sha1 TEXT, status TEXT NOT NULL, error TEXT
 );
+CREATE TABLE IF NOT EXISTS ios_deletion_receipts(
+  token TEXT NOT NULL, capture INTEGER NOT NULL, PRIMARY KEY(token, capture)
+);
+CREATE INDEX IF NOT EXISTS ix_ios_cleanup_source ON cleanups(source, at) WHERE what='ios_photos';
+CREATE INDEX IF NOT EXISTS ix_ios_deletion_finished ON phone_deletions(finished) WHERE status='ios_recently_deleted';
 """
 
 FIELDS = ("name", "path", "source", "kind", "size", "sha1", "ts", "ts_source", "model", "width", "height",
@@ -115,11 +120,41 @@ class Journal:
         with self.connect() as c:
             return [dict(r) for r in c.execute('SELECT * FROM phone_deletions ORDER BY id DESC LIMIT 500')]
 
-    def fingerprints(self) -> list[dict]:
+    def ios_deleted_files(self, source):
         with self.connect() as c:
-            return [dict(r) for r in c.execute(
-                """SELECT id, name, path, source, kind, size, sha1, ts, ts_source, model, width, height, duration,
-                   phash, dhash, deleted_at FROM deleted""")]
+            return [(row['path'], row['sha1']) for row in c.execute('''
+                SELECT DISTINCT p.path, p.sha1 FROM cleanups AS cleanup
+                JOIN phone_deletions AS p ON p.finished = cleanup.at
+                WHERE cleanup.source = ? AND cleanup.what = 'ios_photos' AND p.status = 'ios_recently_deleted'
+            ''', (source,))]
+
+    def record_ios_deletion(self, source, token, items):
+        """Record each verified Photos asset at most once for this QR list."""
+        now = time.time()
+        with self.connect() as c:
+            recorded = []
+            for capture, name, digest in items:
+                inserted = c.execute('INSERT OR IGNORE INTO ios_deletion_receipts VALUES (?, ?)', (token, capture))
+                if inserted.rowcount:
+                    recorded.append((now, now, name, digest))
+            if recorded:
+                c.executemany('''INSERT INTO phone_deletions(at, finished, device, path, sha1, status)
+                                 VALUES (?, ?, 'iPhone / Фото', ?, ?, 'ios_recently_deleted')''', recorded)
+                c.execute('''INSERT INTO cleanups(at, source, what, device, files, bytes)
+                             VALUES (?, ?, 'ios_photos', 'iPhone / Фото', ?, 0)''', (now, source, len(recorded)))
+        return len(items)
+
+    def fingerprints(self, *, latest_source: str | None = None) -> list[dict]:
+        sql = """SELECT id, name, path, source, kind, size, sha1, ts, ts_source, model, width, height, duration,
+                        phash, dhash, deleted_at FROM deleted"""
+        params = ()
+        if latest_source is not None:
+            # record() assigns one timestamp to all fingerprints from a single cleanup.
+            sql += """ WHERE source=? AND deleted_at=(SELECT MAX(deleted_at) FROM deleted WHERE source=?)
+                       ORDER BY id"""
+            params = (latest_source, latest_source)
+        with self.connect() as c:
+            return [dict(r) for r in c.execute(sql, params)]
 
     def thumb(self, jid: int) -> bytes | None:
         with self.connect() as c:

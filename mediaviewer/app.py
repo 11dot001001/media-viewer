@@ -6,11 +6,11 @@ import os
 import subprocess
 import sys
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 from contextlib import closing
 from datetime import datetime
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -18,10 +18,11 @@ from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
 from . import ai, events, gemma, matching, media, ocr, people, quality, trash
+from .ios_handoff import BASKET_SHORTCUT_NAME, FAVORITES_REPORT, SHORTCUT_NAME, create_handoff, favorite_shortcut_name, favorites_progress
 from .journal import Journal
 from .library import Library
 from .phone import FolderDevice, PhoneLibrary, WpdDevice, PHONE_IO_LOCK
-from .phonefind import PhoneFinder, JournalPhoneFinder
+from .phonefind import PhoneFinder, JournalPhoneFinder, ios_trash_manifest
 
 BASE = Path(__file__).resolve().parent.parent
 STATIC = BASE / "static"
@@ -190,11 +191,63 @@ class FindReq(BaseModel):
 
 class JournalFindReq(BaseModel):
     date: str | None = None
+    latest: bool = False
 
 
-class JournalDeleteReq(BaseModel):
+class JournalSelectionReq(BaseModel):
     ids: list[int]
     token: str
+
+
+class TrashIOSHandoffReq(BaseModel):
+    ids: list[int]
+    source: str
+
+
+class IOSCapture(BaseModel):
+    filenames: list[Annotated[str, Field(min_length=1)]] = Field(min_length=1)
+    sha1: list[Annotated[str, Field(pattern=r'^[0-9a-f]{40}$')]] = Field(min_length=1)
+
+
+class IOSWindow(BaseModel):
+    start: str = Field(alias='from')
+    to: str
+    captures: list[IOSCapture] = Field(min_length=1)
+    kind: Literal['image', 'video', ''] | None = None
+
+
+IOSHashList = Annotated[str, Field(pattern=r'^[0-9a-f]{40}(\|[0-9a-f]{40})*$')]
+
+
+class IOSSearchRange(BaseModel):
+    id: str = Field(pattern=r'^\d+$')
+    start: str = Field(alias='from')
+    to: str
+    needed: IOSHashList
+
+
+class IOSSearchTarget(BaseModel):
+    sha1: str = Field(pattern=r'^[0-9a-f]{40}$')
+    name: str
+    ranges: str = Field(pattern=r'^\d+(\|\d+)*$')
+
+
+class IOSSearchStage(BaseModel):
+    queries: list[IOSSearchRange]
+    targets: list[IOSSearchTarget]
+    stage: Literal['narrow', 'final'] = Field(alias='pass')
+
+
+class IOSSearchGroup(BaseModel):
+    kind: Literal['image', 'video', '']
+    digests: IOSHashList
+    stages: list[IOSSearchStage]
+
+
+class IOSDeletionList(BaseModel):
+    format: Literal['mediaviewer-ios-delete-v3', 'mediaviewer-ios-basket-v1', 'mediaviewer-ios-basket-v2']
+    windows: list[IOSWindow] = Field(min_length=1)
+    search: list[IOSSearchGroup] | None = None
 
 
 @app.post('/api/phone-journal/search')
@@ -203,6 +256,8 @@ def journal_phone_search(req: JournalFindReq):
     lb = lib()
     if lb.kind != 'folder':
         raise HTTPException(409, 'Откройте папку, из которой удалялись файлы')
+    if req.latest and req.date:
+        raise HTTPException(400, 'Выберите дату съёмки или последнее удаление')
     if (_journal_finder and _journal_finder.running) or (lb.finder and lb.finder.running):
         raise HTTPException(409, 'Дождитесь завершения операции с телефоном')
     if req.date:
@@ -213,7 +268,7 @@ def journal_phone_search(req: JournalFindReq):
     if not PHONE_IO_LOCK.acquire(blocking=False):
         raise HTTPException(409, 'Телефон занят другой операцией')
     try:
-        _journal_finder = JournalPhoneFinder(lb, DATA, req.date)
+        _journal_finder = JournalPhoneFinder(lb, DATA, req.date, latest=req.latest)
         _journal_finder.start()
     finally:
         PHONE_IO_LOCK.release()
@@ -240,21 +295,117 @@ def journal_phone_thumb(mid: int, phone: bool = False):
     return Response(data, media_type='image/jpeg', headers={'Cache-Control': 'no-store'})
 
 
-@app.post('/api/phone-journal/delete')
-def journal_phone_delete(req: JournalDeleteReq):
+def _journal_selection(req):
     if not _journal_finder or _journal_finder.lib is not lib():
         raise HTTPException(409, 'Повторите поиск в текущей папке')
     if req.token != _journal_finder.token:
         raise HTTPException(409, 'Результаты поиска изменились. Обновите страницу и проверьте выбор заново')
+    return _journal_finder
+
+
+@app.post('/api/phone-journal/delete')
+def journal_phone_delete(req: JournalSelectionReq):
+    finder = _journal_selection(req)
     if not PHONE_IO_LOCK.acquire(blocking=False):
         raise HTTPException(409, 'Телефон занят другой операцией')
     try:
-        _journal_finder.delete_selected(req.ids)
+        finder.delete_selected(req.ids)
     except RuntimeError as e:
         raise HTTPException(409, str(e)) from e
     finally:
         PHONE_IO_LOCK.release()
     return {'started': True}
+
+
+@app.post('/api/phone-journal/ios-check')
+def journal_phone_ios_check(req: JournalSelectionReq):
+    return _journal_ios_manifest(req, for_deletion=False)
+
+
+@app.post('/api/phone-journal/ios-deletion-list')
+def journal_phone_ios_deletion_list(req: JournalSelectionReq):
+    return _journal_ios_manifest(req, for_deletion=True)
+
+
+@app.post('/api/phone-journal/ios-handoff')
+def journal_phone_ios_handoff(req: JournalSelectionReq):
+    library = lib()
+    return _ios_handoff(_journal_ios_manifest(req, for_deletion=True), library)
+
+
+@app.post('/api/phone-journal/ios-handoff-file')
+def journal_phone_ios_handoff_file(req: IOSDeletionList):
+    if req.format == 'mediaviewer-ios-basket-v2' and req.search is None:
+        raise HTTPException(422, 'В списке отсутствует план поиска по времени съёмки')
+    return _ios_handoff(req.model_dump(by_alias=True, exclude_none=True))
+
+
+@app.post('/api/trash/ios-handoff')
+def trash_ios_handoff(req: TrashIOSHandoffReq):
+    library = lib()
+    if library.kind != 'folder' or req.source != str(library.root):
+        raise HTTPException(409, 'Папка в Media Viewer изменилась. Обновите Корзину отбора')
+    try:
+        compact = (DATA / f'{BASKET_SHORTCUT_NAME}.shortcut').is_file()
+        manifest = ios_trash_manifest(library, req.ids, compact=compact)
+    except RuntimeError as e:
+        raise HTTPException(409, str(e)) from e
+    if _lib is not library:
+        raise HTTPException(409, 'Папка в Media Viewer изменилась. Обновите Корзину отбора')
+    handoff = _ios_handoff(manifest, library)
+    return {**handoff, 'count': sum(len(window['captures']) for window in manifest['windows'])}
+
+
+@app.post('/api/phone/ios-favorites-qr')
+def ios_favorites_qr():
+    if not (DATA / f'{favorite_shortcut_name(DATA)}.shortcut').is_file():
+        raise HTTPException(503, 'Подписанная команда для «Избранного» недоступна')
+    try:
+        return create_handoff({}, DATA / f'{SHORTCUT_NAME}.shortcut', favorites_path=DATA / FAVORITES_REPORT)
+    except OSError as e:
+        raise HTTPException(409, f'Не удалось открыть ссылку для iPhone. {e}') from e
+
+
+@app.get('/api/phone/ios-favorites')
+def ios_favorites_report():
+    report = DATA / FAVORITES_REPORT
+    if not report.is_file():
+        raise HTTPException(404, 'Сначала отправьте хэши с iPhone')
+    return FileResponse(report, filename=FAVORITES_REPORT, media_type='application/json',
+                        headers={'Cache-Control': 'no-store'})
+
+
+@app.get('/api/phone/ios-favorites-progress')
+def ios_favorites_progress(token: Annotated[str, Query(pattern=r'^[A-Za-z0-9_-]{32}$')]):
+    return favorites_progress(token)
+
+
+@app.get('/api/phone/ios-favorites-matches')
+def ios_favorites_matches():
+    return lib().ios_favorites.snapshot()
+
+
+def _ios_handoff(manifest, library=None):
+    origin = library or _lib
+    try:
+        return create_handoff(manifest, DATA / f'{SHORTCUT_NAME}.shortcut',
+                              journal=origin.journal if origin else None, source=origin.title if origin else None)
+    except (ValueError, OverflowError) as e:
+        raise HTTPException(422, 'Некорректный диапазон времени в списке iPhone') from e
+    except OSError as e:
+        raise HTTPException(409, f'Не удалось открыть ссылку для iPhone. {e}') from e
+
+
+def _journal_ios_manifest(req, *, for_deletion):
+    if not PHONE_IO_LOCK.acquire(blocking=False):
+        raise HTTPException(409, 'Дождитесь завершения операции с телефоном')
+    try:
+        finder = _journal_selection(req)
+        return finder.ios_manifest(req.ids, for_deletion=for_deletion)
+    except RuntimeError as e:
+        raise HTTPException(409, str(e)) from e
+    finally:
+        PHONE_IO_LOCK.release()
 
 
 @app.get('/api/phone-journal/history')
@@ -434,6 +585,43 @@ def thumb(mid: int):
     return Response(data, media_type="image/jpeg", headers={"Cache-Control": "max-age=31536000, immutable"})
 
 
+@app.get("/api/video-frame/{mid}/{slot}")
+def video_preview_frame(mid: int, slot: int):
+    if not 0 <= slot < 8:
+        raise HTTPException(400)
+    library = lib()
+    info = library.item(mid)
+    if not info or info.get("kind") != "video":
+        raise HTTPException(404)
+    if not media.FFMPEG:
+        raise HTTPException(503, "FFmpeg недоступен")
+    res = library.file_for_view(mid)
+    if not res or not res[0].exists():
+        raise HTTPException(404)
+    path = res[0]
+    import hashlib
+    import io
+    stamp = path.stat()
+    key = hashlib.sha256(f"{path}:{stamp.st_mtime_ns}:{stamp.st_size}:{slot}".encode()).hexdigest()
+    cache = DATA / "video-frames"
+    cache.mkdir(parents=True, exist_ok=True)
+    target = cache / f"{key}.jpg"
+    if target.exists():
+        return FileResponse(target, media_type="image/jpeg")
+    at = max(0, float(info.get("duration") or 0)) * (slot + 0.5) / 8
+    try:
+        frame = media.video_frame(path, at, size=240)
+    except (OSError, subprocess.TimeoutExpired):
+        frame = None
+    if frame is None:
+        raise HTTPException(422, "Не удалось прочитать кадр")
+    buf = io.BytesIO()
+    frame.save(buf, format="JPEG", quality=80)
+    payload = buf.getvalue()
+    target.write_bytes(payload)
+    return Response(payload, media_type="image/jpeg")
+
+
 @app.get("/api/file/{mid}")
 def file(mid: int):
     try:
@@ -471,6 +659,13 @@ class EmptyReq(BaseModel):
 @app.get('/api/trash/selection')
 def trash_selection():
     return lib().trash_selection()
+
+
+@app.get('/api/trash/ios-deleted')
+def trash_ios_deleted():
+    library = lib()
+    ids = library.trash_ios_deleted_ids() if library.kind == 'folder' else []
+    return {'source': str(library.root), 'ids': ids}
 
 
 @app.post("/api/trash/empty")

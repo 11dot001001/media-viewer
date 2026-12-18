@@ -1,6 +1,7 @@
 fastapi>=0.115
 uvicorn>=0.30
 pillow>=11
+qrcode>=8.2
 numpy>=2.0
 pillow-heif>=0.18
 rawpy>=0.22

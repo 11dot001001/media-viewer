@@ -1,0 +1,51 @@
+// Index the native Hash action's output in batches. The final per-photo check
+// still verifies the selected asset before any Delete Photos action receives it.
+const batchFraction = candidatesInRange / 100
+const batchCount = ceil(batchFraction)
+@hashFrom = 1
+repeat photoBatch for batchCount {
+    @hashTo = @hashFrom + 99
+    if @hashTo > candidatesInRange {
+        @hashTo = candidatesInRange
+    }
+    const batchPhotos = getListItems(@rangeCandidates, @hashFrom, @hashTo)
+    const batchPhotoCount = count(batchPhotos)
+    if @bulkHashing == 1 {
+        @rangeHashes = hash(batchPhotos, "SHA1")
+        const batchHashCount = count(@rangeHashes)
+        if batchHashCount != batchPhotoCount {
+            @bulkHashing = 0
+        }
+    }
+    if @bulkHashing == 0 {
+        @rangeHashes = list()
+        for onePhoto in batchPhotos {
+            const singleHash = hash(@onePhoto, "SHA1")
+            rawAction("is.workflow.actions.appendvariable", {
+                "WFVariableName": "rangeHashes",
+                "WFInput": "${singleHash}"
+            })
+        }
+    }
+    const hashCount = count(@rangeHashes)
+    if hashCount != batchPhotoCount {
+        show("Не удалось рассчитать SHA‑1 для всего набора кандидатов. Поиск остановлен.")
+        stop()
+    }
+    @batchIndex = 0
+    for batchDigest in @rangeHashes {
+        @batchIndex = @batchIndex + 1
+        const rangeDigest = lowercase(@batchDigest)
+        const cacheKey = text("|{rangeDigest}|")
+        if @pending contains cacheKey {
+            const rangePhoto = getListItem(batchPhotos, @batchIndex)
+            rawAction("is.workflow.actions.appendvariable", {
+                "WFVariableName": "rangePhotos",
+                "WFInput": "${rangePhoto}"
+            })
+            @rangePhotoIndex = @rangePhotoIndex + 1
+            @rangeHits = "{@rangeHits}{rangeID}:{rangeDigest}:{@rangePhotoIndex}\n"
+        }
+    }
+    @hashFrom = @hashTo + 1
+}

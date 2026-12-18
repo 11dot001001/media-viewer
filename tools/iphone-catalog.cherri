@@ -1,0 +1,100 @@
+// Find Photos retrieves days. Each asset's own timestamp determines its range.
+const dayKeys = getValue(rangeParams, "days")
+const catalog = getDictionary(catalogValue)
+for dayInput in dayKeys {
+    const catalogKey = text("{@dayInput}")
+    const visitKey = text("|{catalogKey}|")
+    if @catalogDays !contains visitKey {
+        const catalogDayItem = getValue(catalog, catalogKey)
+        const catalogDay = getDictionary(catalogDayItem)
+        const dateMapItem = getValue(catalogDay, "minutes")
+        const dateMap = getDictionary(dateMapItem)
+        const catalogFrom = getValue(catalogDay, "from")
+        const catalogTo = getValue(catalogDay, "to")
+        const catalogStarts = getDates(catalogFrom)
+        const catalogEnds = getDates(catalogTo)
+        const catalogStart = getListItem(catalogStarts, 1)
+        const catalogEnd = getListItem(catalogEnds, 1)
+        nothing()
+        const catalogItems = findPhotosByDate(catalogStart, catalogEnd)
+        const total = count(catalogItems)
+        @catalogCandidates = @catalogCandidates + total
+        if total > 0 {
+            @catalogSource = catalogItems
+            if progressiveKind == "image" {
+                @catalogSource = filterPhotosByKind(catalogItems, "exclude")
+            } else {
+                if progressiveKind == "video" {
+                    @catalogSource = filterPhotosByKind(catalogItems, "only")
+                }
+            }
+            const localExpectedValue = getValue(catalogDay, "localStart")
+            const localExpected = text("{localExpectedValue}")
+            const localOnPhone = formatDate("{catalogStart}", "Custom", "yyyyMMddHHmmxx")
+            if localExpected && localOnPhone == localExpected {
+                const localMapValue = getValue(catalogDay, "localMinutes")
+                @localMap = getDictionary(localMapValue)
+            }
+            for catalogPhoto in @catalogSource {
+                @keepSize = 1
+                if fastSizes {
+                    const mediaSize = getPhotoProperty(@catalogPhoto, "File Size")
+                    const byteText = replaceText('[ \u00a0\u202f]', "", "{mediaSize.number}", true, true)
+                    const exactBytes = matchText('^[1-9][0-9]*$', byteText)
+                    if exactBytes {
+                        const sizeKey = text("|{byteText}|")
+                        if fastSizes !contains sizeKey {
+                            @keepSize = 0
+                        }
+                    } else {
+                        @unknownSizes = @unknownSizes + 1
+                    }
+                }
+                if @keepSize == 1 {
+                    @sizeCandidates = @sizeCandidates + 1
+                    const captured = getPhotoProperty(@catalogPhoto, "Date Taken")
+                    if captured {
+                        @rangeText = ""
+                        if localExpected && localOnPhone == localExpected {
+                            const localKey = formatDate("{captured}", "Custom", "yyyyMMddHHmmxx")
+                            const localLookup = getDictionary(@localMap)
+                            const candidateLocal = getValue(localLookup, localKey)
+                            @rangeText = text("{candidateLocal}")
+                        } else {
+                            const elapsed = secondsBetween("{catalogStart}", "{captured}", "Seconds")
+                            if elapsed >= 0 {
+                                const minutes = elapsed / 60
+                                const minute = floor(minutes)
+                                const minuteText = text("{minute}")
+                                const minuteKey = replaceText('[^0-9]', "", minuteText, true, true)
+                                const candidateRange = getValue(dateMap, minuteKey)
+                                @rangeText = text("{candidateRange}")
+                            }
+                        }
+                        if @rangeText {
+                            rawAction("is.workflow.actions.appendvariable", {
+                                "WFVariableName": "catalogPhotos",
+                                "WFInput": "${catalogPhoto}"
+                            })
+                            @catalogPhotoIndex = @catalogPhotoIndex + 1
+                            @catalogEntries = "{@catalogEntries}{@rangeText}:{@catalogPhotoIndex}\n"
+                        }
+                    }
+                }
+            }
+        }
+        @catalogDays = "{@catalogDays}{catalogKey}|"
+    }
+}
+const catalogPattern = text("(?m)(?<=^{rangeID}:)[0-9]+$")
+const catalogMatches = matchText(catalogPattern, @catalogEntries)
+@photosInRange = list()
+for matchIndex in catalogMatches {
+    const matchedNumbers = getNumbers(@matchIndex)
+    @catalogMatchIndex = getListItem(matchedNumbers, 1)
+    const catalogMatch = getListItem(@catalogPhotos, @catalogMatchIndex)
+    rawAction("is.workflow.actions.appendvariable", {
+        "WFVariableName": "photosInRange",
+        "WFInput": "${catalogMatch}"
+    })
+}

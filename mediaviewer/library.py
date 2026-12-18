@@ -11,12 +11,15 @@ import time
 import traceback
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import closing
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
 
 from . import ai, copies, grouping, media, trash
 from .classify import classify
+from .ios_favorites import FavoritesMatcher
 from .journal import Journal
 
 SKIP_DIRS = {trash.REJECTED_DIR, "$RECYCLE.BIN", "System Volume Information", ".thumbnails", ".trashed", "@eaDir"}
@@ -31,6 +34,18 @@ def cloud_only(p: Path) -> bool:
         return bool(getattr(p.stat(), "st_file_attributes", 0) & CLOUD_ONLY_ATTRS)
     except OSError:
         return False
+
+
+def _file_signature(stat):
+    return stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino
+
+
+@lru_cache(maxsize=2048)
+def _receipt_file_sha1(path, signature):
+    digest = Library._sha1(path)
+    if _file_signature(path.stat()) != signature:
+        raise OSError('File changed during the receipt lookup')
+    return digest
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS media(
@@ -67,6 +82,7 @@ CREATE INDEX IF NOT EXISTS ix_faces_cluster ON faces(cluster);
 CREATE TABLE IF NOT EXISTS ocr(id INTEGER PRIMARY KEY, version INTEGER, mtime REAL, text TEXT);
 CREATE TABLE IF NOT EXISTS lookalike(a INTEGER, b INTEGER, ma REAL, mb REAL, score REAL, PRIMARY KEY(a, b));
 CREATE TABLE IF NOT EXISTS persons(id INTEGER PRIMARY KEY, name TEXT, hidden INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS ios_favorite_hashes(path TEXT PRIMARY KEY, size INTEGER, mtime REAL, sha1 TEXT NOT NULL);
 """
 
 STATUS_NONE, STATUS_KEEP, STATUS_REJECT = 0, 1, 2
@@ -111,6 +127,7 @@ class Library:
         self._thread: threading.Thread | None = None
         self._group_lock = threading.Lock()
         self.finder = None  # PhoneFinder: поиск файлов корзины на телефоне
+        self.ios_favorites = FavoritesMatcher(self)
         self.analyzer = None  # ai.Analyzer: анализ нейросетью, запускается со страницы «AI»
         self.rater = None  # quality.Rater: оценка кадров (глаза, резкость лиц), запускается со страницы «AI»
         self.reader = None  # ocr.Reader: чтение текста на снимках, запускается со страницы «AI»
@@ -197,6 +214,7 @@ class Library:
 
     def stop(self) -> None:
         self._cancel.set()
+        self.ios_favorites.stop()
         for job in (self.analyzer, self.rater, self.reader):
             if job is not None:
                 job.cancel()
@@ -573,8 +591,32 @@ class Library:
             rows = [dict(r) for r in c.execute(
                 'SELECT * FROM media WHERE status=? OR parent_id IN (SELECT id FROM media WHERE status=?) ORDER BY id',
                 (STATUS_REJECT, STATUS_REJECT))]
-        return {'source': str(self.root), 'ids': [r['id'] for r in rows if r['parent_id'] is None],
+        return {'source': str(self.root), 'title': self.title, 'ids': [r['id'] for r in rows if r['parent_id'] is None],
                 'token': self._trash_token(rows)}
+
+    def trash_ios_deleted_ids(self):
+        fingerprints = defaultdict(set)
+        for name, digest in self.journal.ios_deleted_files(self.title):
+            fingerprints[name].add(digest)
+        if not fingerprints:
+            return []
+
+        with closing(self.connect()) as c:
+            rows = c.execute('SELECT id, path FROM media WHERE parent_id IS NULL AND status=? ORDER BY id',
+                             (STATUS_REJECT,)).fetchall()
+        matched = []
+        for row in rows:
+            path = self.local_path(row['path'])
+            digests = fingerprints.get(path.name)
+            if not digests or cloud_only(path):
+                continue
+            try:
+                digest = _receipt_file_sha1(path, _file_signature(path.stat()))
+            except OSError:
+                continue
+            if digest in digests:
+                matched.append(row['id'])
+        return matched
 
     @staticmethod
     def _trash_token(rows):

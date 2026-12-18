@@ -1,0 +1,200 @@
+#include 'actions/crypto'
+#include 'actions/calendar'
+#include 'actions/math'
+#include 'actions/text'
+
+// build_iphone_check.py encodes the native photo predicates after compilation.
+action 'filter.photos' findPhotosByName(text name: 'WFContentItemFilter')
+
+action 'filter.photos' findPhotosByDate(variable start: 'MediaViewerStart', variable end: 'MediaViewerEnd')
+
+action 'adjustdate' addSearchSeconds(variable origin: 'MediaViewerDateOrigin', variable offset: 'MediaViewerSeconds')
+
+action 'properties.images' getPhotoProperty(variable photo: 'WFInput', text property: 'WFContentItemPropertyName')
+
+action 'gettimebetweendates' secondsBetween(text start: 'WFTimeUntilFromDate', text end: 'WFInput', text unit: 'WFTimeUntilUnit'): number
+
+action 'filter.photos' filterPhotosByName(variable photos: 'WFContentItemInputParameter', text name: 'WFContentItemFilter')
+
+action 'filter.photos' filterPhotosByKind(variable photos: 'WFContentItemInputParameter', text mode: 'MediaViewerVideoMode')
+
+const manifest = getDictionary(@rawManifest)
+const version = getValue(manifest, "format")
+const format = text("{version}")
+@byContent = 0
+@progressiveSearch = 0
+@previewOnly = 0
+if format == "mediaviewer-ios-basket-v1" && useWindows == true {
+    @byContent = 1
+} else {
+    if format == "mediaviewer-ios-basket-v2" && useWindows == true {
+        @progressiveSearch = 1
+    } else {
+        if format == "mediaviewer-ios-basket-probe-v2" && useWindows == true {
+            @progressiveSearch = 1
+            @previewOnly = 1
+        } else {
+            if format != expectedFormat {
+                show("Выбран JSON для другой операции. Откройте список, скачанный для этой команды из Media Viewer.")
+                stop()
+            }
+        }
+    }
+}
+
+if useWindows == true {
+    @windows = getValue(manifest, "windows")
+} else {
+    @windows = list("library")
+}
+@matchReport = text("Сверка SHA‑1")
+@approvedHashes = "|"
+@approvedCount = 0
+@verifiedPhotos = list()
+if @progressiveSearch == 1 {
+    #include 'iphone-progressive.cherri'
+}
+for window in @windows {
+    @from = ""
+    @windowContent = 0
+    if useWindows == true {
+        const group = getDictionary(@window)
+        @captures = getValue(group, "captures")
+        const firstDate = getValue(group, "from")
+        @from = text("{firstDate}")
+        if @from && @progressiveSearch == 1 {
+            // The progressive plan already searched captures with dates.
+            @captures = list()
+        }
+        if @from && @progressiveSearch == 0 {
+            const lastDate = getValue(group, "to")
+            const starts = getDates(@from)
+            const ends = getDates(lastDate)
+            const start = getListItem(starts, 1)
+            const end = getListItem(ends, 1)
+            nothing()
+            const datedPhotos = findPhotosByDate(start, end)
+            @poolSize = count(datedPhotos)
+            if @byContent == 1 {
+                @windowContent = 1
+                @photos = datedPhotos
+                if @poolSize > 0 {
+                    const kind = getValue(group, "kind")
+                    const mediaType = text("{kind}")
+                    if mediaType == "image" {
+                        @photos = filterPhotosByKind(datedPhotos, "exclude")
+                    } else {
+                        if mediaType == "video" {
+                            @photos = filterPhotosByKind(datedPhotos, "only")
+                        }
+                    }
+                }
+                @hashIndex = ""
+                @photoIndex = 0
+                for datedPhoto in @photos {
+                    @photoIndex = @photoIndex + 1
+                    const candidateHash = hash(@datedPhoto, "SHA1")
+                    const indexedHash = lowercase(candidateHash)
+                    @hashIndex = "{@hashIndex}{indexedHash}:{@photoIndex}\n"
+                }
+            }
+        }
+    } else {
+        @captures = getValue(manifest, "captures")
+    }
+    for capture in @captures {
+        const entry = getDictionary(@capture)
+        const filenames = getValue(entry, "filenames")
+        const first = getListItem(filenames, 1)
+        const firstName = text("{first}")
+        const digests = getValue(entry, "sha1")
+        const stem = replaceText('\.[^.]+$', "", firstName, true, true)
+        const query = replaceText('^IMG_[EO]?(?=[0-9]+$)', "", stem, false, true)
+
+        if query {
+            if @windowContent == 0 {
+                if @from {
+                    if @poolSize > 0 {
+                        @photos = filterPhotosByName(datedPhotos, query)
+                    } else {
+                        @photos = list()
+                    }
+                } else {
+                    nothing()
+                    @photos = findPhotosByName(query)
+                    const byNumber = count(@photos)
+                    if byNumber == 0 && query != stem {
+                        nothing()
+                        @photos = findPhotosByName(stem)
+                    }
+                }
+            }
+            const candidates = count(@photos)
+            if candidates > 40 && @windowContent == 0 {
+                @matchReport = "{@matchReport}\n{firstName} · пропущен, слишком много кандидатов ({candidates})"
+            } else {
+                @matches = 0
+                @matchedHash = ""
+                @index = 0
+                @matchedIndex = 0
+                if @windowContent == 1 {
+                    for expected in digests {
+                        const lookup = text("(?m)(?<=^{@expected}:)[0-9]+$")
+                        const indices = matchText(lookup, @hashIndex)
+                        const hits = count(indices)
+                        @matches = @matches + hits
+                        if hits == 1 {
+                            const indexText = getListItem(indices, 1)
+                            const numbers = getNumbers(indexText)
+                            @matchedIndex = getListItem(numbers, 1)
+                            @matchedHash = text("{@expected}")
+                        }
+                    }
+                } else {
+                    for photo in @photos {
+                        @index = @index + 1
+                        const digest = hash(@photo, "SHA1")
+                        const normalized = lowercase(digest)
+                        for same in digests {
+                            if normalized == @same {
+                                @matches = @matches + 1
+                                @matchedHash = normalized
+                                @matchedIndex = @index
+                            }
+                        }
+                    }
+                }
+                if @matches == 1 {
+                    const exactPhoto = getListItem(@photos, @matchedIndex)
+                    rawAction("is.workflow.actions.appendvariable", {
+                        "WFVariableName": "verifiedPhotos",
+                        "WFInput": "${exactPhoto}"
+                    })
+                    @approvedCount = @approvedCount + 1
+                    @approvedHashes = "{@approvedHashes}{@matchedHash}|"
+                    @matchReport = "{@matchReport}\n{firstName} · совпадение SHA‑1"
+                } else {
+                    @matchReport = "{@matchReport}\n{firstName} · пропущен, кандидатов {candidates}, совпадений SHA‑1 {@matches}"
+                }
+            }
+        }
+    }
+}
+
+const ready = count(@verifiedPhotos)
+if ready != @approvedCount {
+    show("Список объектов не прошёл контроль количества. Операция остановлена.")
+    stop()
+}
+
+@seenHashes = "|"
+for candidate in @verifiedPhotos {
+    const checkedDigest = hash(@candidate, "SHA1")
+    const verifiedDigest = lowercase(checkedDigest)
+    const fingerprint = text("|{verifiedDigest}|")
+    if @approvedHashes !contains fingerprint || @seenHashes contains fingerprint {
+        show("Список объектов не прошёл контроль SHA‑1. Операция остановлена.")
+        stop()
+    }
+    @seenHashes = "{@seenHashes}{verifiedDigest}|"
+}

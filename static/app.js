@@ -126,6 +126,8 @@ const S = {
   folder: { size: null, files: null },
   source: null, match: null, journal: 0,
   find: { phase: 'idle' },
+  iosDeleted: { source: null, ids: new Set() },
+  iosFavorites: { source: null, ids: new Set() },
   phoneFilter: 'all',  // корзина: all | found | missing
   ai: { ready: false, labels: [] },  // нейросеть: установлена ли модель, список смысловых категорий
   aiInfo: null,  // состояние страницы «AI» (/api/ai)
@@ -155,9 +157,12 @@ async function init() {
 }
 
 function applyState(st) {
-  if (S.root !== st.root) resetEvents();
+  const sourceChanged = S.root !== st.root;
+  if (sourceChanged) resetEvents();
   S.root = st.root;
   S.source = st.source;
+  if (sourceChanged) scheduleIOSFavorites();
+  S.tools = st.tools;
   S.journal = st.journal || 0;
   if (S.source?.kind !== 'phone') S.match = null;
   S.settings = st.settings;
@@ -679,6 +684,7 @@ function renderCats() {
 
 // ============================================================ отрисовка
 function setView(v) {
+  stopVideoHover();
   S.view = v;
   if (v === 'trash') S.stats = null;  // статистику перечитываем при каждом открытии корзины
   S.selected.clear();
@@ -690,6 +696,7 @@ function setView(v) {
 }
 
 function render() {
+  stopVideoHover();
   updateCounts();
   const pages = {
     grid: ['Все снимки', 'Фото и видео, собранные по дням'],
@@ -719,11 +726,48 @@ function render() {
   ({ grid: renderGrid, events: renderEvents, series: renderSeries, dups: renderDups, map: renderMap, trash: renderTrash, stats: () => renderStats(), clean: renderClean, people: renderPeople })[S.view]();
 }
 
+function isIOSFavorite(id) {
+  return S.iosFavorites?.source === S.root && S.iosFavorites?.ids.has(id);
+}
+
+function iosFavoriteBadge(count = null) {
+  const label = count === null ? 'В «Избранном» iPhone'
+    : `${plural(count, 'кадр', 'кадра', 'кадров')} из серии в «Избранном» iPhone`;
+  return `<span class="bdg ios-favorite" role="img" aria-label="${label}" title="${label}">♥${count === null ? '' : ` ${count}`}</span>`;
+}
+
+let iosFavoritesTimer, iosFavoritesRequest = 0;
+function scheduleIOSFavorites(delay = 0) {
+  clearTimeout(iosFavoritesTimer);
+  const request = ++iosFavoritesRequest;
+  const source = S.root;
+  if (!source) return;
+  iosFavoritesTimer = setTimeout(async () => {
+    let pending = false;
+    try {
+      const data = await api('/api/phone/ios-favorites-matches');
+      if (request !== iosFavoritesRequest || data.source !== S.root) return;
+      pending = data.phase === 'matching' || data.phase === 'waiting';
+      const previous = S.iosFavorites;
+      if (previous.source !== source || data.ids.length !== previous.ids.size || data.ids.some(id => !previous.ids.has(id))) {
+        S.iosFavorites = { source, ids: new Set(data.ids) };
+        if (S.items.length) rerenderKeepScroll();
+        if (!$('#viewer').classList.contains('hidden')) updateVBadge();
+        if (!$('#review').classList.contains('hidden')) refreshReview();
+      }
+    } catch { /* Recheck the local report on the next poll. */ }
+    finally {
+      if (request === iosFavoritesRequest) scheduleIOSFavorites(pending ? 2000 : 15000);
+    }
+  }, delay);
+}
+
 function tileHTML(it, o = {}) {
   const cls = ['tile', 'st-' + it.st];
   if (S.selected.has(it.id)) cls.push('sel');
   if (S.focus === it.id) cls.push('focus');
   let style = '';
+  let seriesFavorites = 0;
   const b = [];
   if (it.s && !o.noSeries) {
     cls.push('ser');
@@ -733,12 +777,19 @@ function tileHTML(it, o = {}) {
       const n = S.series.get(it.s)?.length || 0;
       b.push(`<span class="bdg ser" data-ser="${it.s}" title="Серия из ${n} кадров — разобрать (S)"><svg class="i"><use href="#i-layers"/></svg>${n}</span>`);
     }
-    if (o.stack) cls.push('stack');
+    if (o.stack) {
+      cls.push('stack');
+      seriesFavorites = S.series.get(it.s)?.filter(frame => isIOSFavorite(frame.id)).length || 0;
+    }
   }
   if (it.sb && !o.noSeries) b.push('<span class="bdg best" title="Рекомендуется оставить (самый резкий)">★</span>');
+  if (seriesFavorites) b.push(iosFavoriteBadge(seriesFavorites));
+  else if (isIOSFavorite(it.id)) b.push(iosFavoriteBadge());
   if (it.m === 'deleted') b.push(`<span class="bdg mdel${it.ms ? '' : ' weak'}" title="${it.ms ? 'Удалён' : 'Похоже, удалён'} в облаке: ${esc(it.mr)}">☁✕</span>`);
   else if (it.m === 'cloud') b.push(`<span class="bdg mcloud${it.ms ? '' : ' weak'}" title="${it.ms ? 'Есть' : 'Похоже, есть'} в облаке: ${esc(it.mr)}">☁</span>`);
-  if (typeof it.ph === 'string') b.push(`<span class="bdg phone" title="Есть на телефоне: ${esc(it.ph)}">${PHONE_ICON}</span>`);
+  const iosDeleted = S.view === 'trash' && S.iosDeleted.source === S.root && S.iosDeleted.ids.has(it.id);
+  if (iosDeleted) b.push('<span class="bdg ios-deleted" title="По отчёту iPhone о переносе в «Недавно удалённые»">Удалено с iPhone</span>');
+  else if (typeof it.ph === 'string') b.push(`<span class="bdg phone" title="Есть на телефоне: ${esc(it.ph)}">${PHONE_ICON}</span>`);
   else if (it.ph === 0) b.push(`<span class="bdg nophone" title="На телефоне не найден">${PHONE_ICON}<i>✕</i></span>`);
   else if (it.ph === -2) b.push(`<span class="bdg phmis" title="Не удалось прочитать файл с телефона для сверки — разблокируйте iPhone и повторите поиск">${PHONE_ICON}<i>?</i></span>`);
   else if (it.ph === -1) b.push(`<span class="bdg phmis" title="На телефоне есть файл того же размера и даты, но содержимое другое — его не удалим">${PHONE_ICON}<i>≠</i></span>`);
@@ -749,7 +800,7 @@ function tileHTML(it, o = {}) {
   if (it.cl) b.push('<span class="bdg offline" title="Файл ещё не скачан из облака на компьютер, поэтому не разобран: нет миниатюры, серий и дубликатов. Когда он скачается, пересканируйте папку.">☁↓</span>');
   const dur = it.k === 'v' ? `<span class="bdg vid-dur">▶ ${fmtDur(it.dur)}</span>` : '';
   // в корзине у найденных на телефоне — миниатюра, которую прислал сам iPhone
-  const inset = S.view === 'trash' && typeof it.ph === 'string'
+  const inset = S.view === 'trash' && !iosDeleted && typeof it.ph === 'string'
     ? `<span class="ph-inset" title="Так этот файл выглядит на iPhone: ${esc(it.ph.split('/').pop())}"><img src="${phoneThumbUrl(it)}" alt="" onerror="this.parentNode.remove()"><i>iPhone</i></span>` : '';
   return `<div class="${cls.join(' ')}" data-id="${it.id}" style="${style}" title="${esc(fileName(it))} · ${fmtSize(it.sz)}">` +
     `<div class="img"><img loading="lazy" decoding="async" src="${thumbUrl(it)}" alt=""></div>` +
@@ -946,14 +997,17 @@ function renderSeries() {
     const best = arr.filter(i => i.sb).length;
     const isDone = seriesDone(sid);
     const kept = arr.filter(i => i.st === 1).length;
+    const favorites = arr.filter(it => isIOSFavorite(it.id)).length;
+    const preview = arr.slice(0, 40).concat(arr.slice(40).filter(it => isIOSFavorite(it.id)));
     html += `<div class="card scard ${isDone ? 'done' : ''}" data-sid="${sid}" style="--sc:${seriesColor(sid)}">
       <div class="card-head"><span class="dot" style="width:10px;height:10px;border-radius:3px;background:var(--sc)"></span>
         <span class="t">${fmtDT(arr[0].t)}</span>
         <span class="sub">${plural(arr.length, 'кадр', 'кадра', 'кадров')} · ${fmtSize(size)} · за ${span < 60 ? span.toFixed(span < 10 ? 1 : 0) + ' с' : Math.round(span / 60) + ' мин'}${arr[0].cam ? ' · ' + esc(arr[0].cam) : ''}</span>
+        ${favorites ? iosFavoriteBadge(favorites) : ''}
         <div class="spacer"></div>
         ${isDone ? `<span class="pill ok">✓ разобрано · оставлено ${kept}</span>` : `<span class="pill">★ рекомендуется оставить ${best}</span>`}
       </div>
-      <div class="strip">${arr.slice(0, 40).map(it => tileHTML(it, { noSeries: true }).replace('<div class="badges">', `<div class="badges">${it.sb ? '<span class="bdg best">★</span>' : ''}`)).join('')}</div>
+      <div class="strip">${preview.map(it => tileHTML(it, { noSeries: true }).replace('<div class="badges">', `<div class="badges">${it.sb ? '<span class="bdg best">★</span>' : ''}`)).join('')}</div>
     </div>`;
   }
   el.innerHTML = html;
@@ -995,7 +1049,34 @@ function renderDups() {
   el.innerHTML = html;
 }
 
+let iosDeletedTimer = null;
+
+const shouldPollIOSDeletions = () => S.view === 'trash' && S.source?.kind === 'folder' && S.items.some(i => i.st === 2);
+
+async function refreshTrashIOSDeletions() {
+  if (!shouldPollIOSDeletions()) {
+    iosDeletedTimer = null;
+    return;
+  }
+  const source = S.root;
+  try {
+    const data = await api('/api/trash/ios-deleted');
+    if (S.view === 'trash' && S.root === source && data.source === source) {
+      const previous = S.iosDeleted;
+      if (previous.source !== source || previous.ids.size !== data.ids.length || data.ids.some(id => !previous.ids.has(id))) {
+        S.iosDeleted = { source, ids: new Set(data.ids) };
+        renderTrash();
+        loadStats();
+      }
+    }
+  } catch { /* The next refresh retries a temporary connection failure. */ }
+  finally {
+    iosDeletedTimer = shouldPollIOSDeletions() ? setTimeout(refreshTrashIOSDeletions, 4000) : null;
+  }
+}
+
 function renderTrash() {
+  if (iosDeletedTimer === null && shouldPollIOSDeletions()) iosDeletedTimer = setTimeout(refreshTrashIOSDeletions, 0);
   const el = $('#view-trash');
   const all = sortList(S.items.filter(i => i.st === 2));
   const checked = all.some(i => i.ph != null);
@@ -1013,7 +1094,8 @@ function renderTrash() {
     + (S.trashTarget !== 'phone' ? ` Отпечатки удалённых снимков запоминаются в журнале (сейчас в нём ${S.journal}): при сверке с телефоном их копии будут сразу помечены к удалению.` : '');
   let html = `<div class="list-head">
     <span class="sub">${plural(all.length, 'файл', 'файла', 'файлов')} · ${fmtSize(size)}</span><div class="spacer"></div>
-    ${S.source?.kind === 'folder' ? `<button class="btn" data-act="phone-find" ${all.length && !findRunning() ? '' : 'disabled'} title="Найти эти снимки на подключённом iPhone, чтобы удалить их и оттуда">${PHONE_ICON} Найти на телефоне</button>` : ''}
+    ${S.source?.kind === 'folder' ? `<button class="btn" data-act="trash-ios-handoff">Открыть на iPhone по QR</button>
+    <button class="btn" data-act="phone-find" ${all.length && !findRunning() ? '' : 'disabled'} title="Найти эти снимки на подключённом iPhone, чтобы удалить их и оттуда">${PHONE_ICON} Найти на телефоне</button>` : ''}
     <button class="btn ghost" data-act="trash-restore" ${all.length ? '' : 'disabled'}>Вернуть все</button>
     <button class="btn danger" data-act="trash-empty" ${all.length ? '' : 'disabled'}>Удалить ${all.length ? plural(all.length, 'файл', 'файла', 'файлов') : ''}${S.trashTarget === 'phone' ? ' с телефона' : ''}…</button></div>`;
   html += journalPhoneHTML();
@@ -1365,6 +1447,7 @@ function showV() {
       if (n && n.k === 'i') new Image().src = fileUrl(n);
     }
   }
+  renderVideoFrames(it);
   updateVBadge();
   renderStrip();
   if (V.info) loadInfo(it);
@@ -1410,7 +1493,9 @@ function videoFallback(it, why) {
 
 function updateVBadge() {
   const it = V.list[V.idx];
-  $('#vBadge').innerHTML = it?.st === 1 ? '<span class="k">✓ Оставить</span>' : it?.st === 2 ? '<span class="r">✕ К удалению</span>' : '';
+  const mark = it?.st === 1 ? '<span class="k">✓ Оставить</span>' : it?.st === 2 ? '<span class="r">✕ К удалению</span>' : '';
+  const favorite = isIOSFavorite(it?.id) ? '<span class="ios-favorite">♥ В «Избранном» iPhone</span>' : '';
+  $('#vBadge').innerHTML = [mark, favorite].filter(Boolean).join(' ');
 }
 
 function vStep(d) {
@@ -1590,7 +1675,10 @@ function showReview() {
     const best = R.mode === 'series' ? it.sb : it.id === sharpest.id && it.k === 'i';
     return `<div class="rf" data-id="${it.id}">
       ${best ? `<span class="best-tag">★ ${R.mode === 'series' ? 'рекомендуется' : 'самый резкий'}</span>` : ''}
-      ${it.qc > 0 ? `<span class="eyes-tag" title="Закрыты глаза: ${it.qc} из ${plural(it.qf, 'лица', 'лиц', 'лиц')}"><svg class="i"><use href="#i-eye-off"/></svg>закрыты глаза</span>` : ''}
+      <div class="rf-photo-tags">
+        <span class="ios-favorite favorite-tag${isIOSFavorite(it.id) ? '' : ' hidden'}" title="В «Избранном» iPhone">♥ Избранное</span>
+        ${it.qc > 0 ? `<span class="eyes-tag" title="Закрыты глаза: ${it.qc} из ${plural(it.qf, 'лица', 'лиц', 'лиц')}"><svg class="i"><use href="#i-eye-off"/></svg>закрыты глаза</span>` : ''}
+      </div>
       <div class="rf-img"><img alt=""></div>
       <div class="rf-bar"><span class="n">${i < 9 ? i + 1 : ''}</span><span>${R.mode === 'series' ? fmtTime(it.t) : esc(fileName(it))}</span>
         ${it.sh != null ? `<span class="sharp" title="Резкость: ${Math.round(it.sh)}"><i style="width:${Math.round((it.sh / maxSh) * 100)}%"></i></span>` : ''}
@@ -1603,7 +1691,9 @@ function showReview() {
 
 function refreshReview() {
   for (const f of $$('#rGrid .rf')) {
-    const d = R.dec.get(+f.dataset.id);
+    const id = +f.dataset.id;
+    const d = R.dec.get(id);
+    $('.ios-favorite', f).classList.toggle('hidden', !isIOSFavorite(id));
     f.classList.toggle('k', d === 1);
     f.classList.toggle('r', d === 2);
     $('.state', f).textContent = d === 2 ? '✕ удалить' : '✓ оставить';
@@ -1738,9 +1828,17 @@ async function onAction(act, el) {
     case 'trash-restore': applyStatuses(new Map(S.items.filter(i => i.st === 2).map(i => [i.id, 0]))); break;
     case 'trash-empty': emptyTrash(); break;
     case 'phone-find': phoneFind(); break;
+    case 'trash-ios-handoff': showTrashIOSQR(); break;
     case 'journal-search': searchJournalPhone(); break;
+    case 'journal-search-latest': searchJournalPhone(true); break;
+    case 'journal-ios-check': downloadJournalIOSList(); break;
+    case 'journal-ios-deletion-list': downloadJournalIOSList(true); break;
+    case 'journal-ios-handoff': showJournalIOSQR(); break;
+    case 'journal-ios-file-handoff': showJournalIOSQR(true); break;
     case 'journal-delete': deleteJournalPhone(); break;
     case 'journal-history': journalPhoneHistory(); break;
+    case 'journal-select-all': selectJournalFiles(true); break;
+    case 'journal-clear-selection': selectJournalFiles(false); break;
     case 'journal-more': J.limit += 100; refreshJournalPanel(); break;
     case 'journal-filter': J.filter = el.dataset.v; J.limit = 100; refreshJournalPanel(); break;
     case 'stats-more': statsModal(); break;
@@ -1801,24 +1899,26 @@ async function emptyTrash() {
   const confirmedSource = S.root;
   let selection;
   try { selection = await api('/api/trash/selection'); } catch (e) { toast(esc(e.message), true); return; }
-  if (selection.source !== confirmedSource || selection.ids.length !== list.length || list.some(i => !selection.ids.includes(i.id))) {
+  if (S.root !== confirmedSource || selection.title !== confirmedSource ||
+      selection.ids.length !== list.length || list.some(i => !selection.ids.includes(i.id))) {
     toast('Список изменился. Обновите страницу и проверьте выбор.', true); return;
   }
+  const request = { ids: selection.ids, source: selection.source, token: selection.token };
   const ok = await confirmModal(phone ? 'Удалить с телефона?' : 'Удалить отобранные файлы?',
     (phone
-      ? `<p>С телефона будут удалены ${plural(list.length, 'файл', 'файла', 'файлов')} (${fmtSize(size)}).</p>` +
-        (notInCloud ? `<p>${plural(notInCloud, 'снимок', 'снимка', 'снимков')} нет в облаке — их копии сначала попадут в Корзину Windows.</p>` : '<p>Все они есть в облаке или удалены там, копии не сохраняются.</p>') +
+      ? `<p>Выбрано ${plural(list.length, 'снимок', 'снимка', 'снимков')} на телефоне.</p>` +
+        (notInCloud ? `<p>${plural(notInCloud, 'показанный файл', 'показанных файла', 'показанных файлов')} без копии в облаке сначала сохранятся в Корзине Windows.</p>` : '') +
         '<p class="muted">Не отключайте телефон и не блокируйте его до конца удаления.</p>'
       : `<p>${plural(list.length, 'файл', 'файла', 'файлов')} (${fmtSize(size)}) будут перемещены ${where}.</p>`) +
-    (pairs ? `<p>Вместе с ними удалятся связанные файлы (RAW, Live Photo) — у ${plural(pairs, 'снимка', 'снимков', 'снимков')}.</p>` : '') +
-    (onPhone ? `<p style="margin-top:12px"><b>Будут удалены с телефона</b> — слева файл из облака, справа миниатюра с iPhone:</p>
+    (pairs && !phone ? `<p>Из папки вместе с ними удалятся связанные файлы (RAW, Live Photo) — у ${plural(pairs, 'снимка', 'снимков', 'снимков')}.</p>` : '') +
+    (onPhone ? `<p style="margin-top:12px"><b>Совпадения на телефоне</b> — слева файл из облака, справа миниатюра с iPhone.</p>
        <div class="mini-pairs">${list.filter(i => typeof i.ph === 'string').map(i => `
          <div class="mp" title="${esc(fileName(i))} ↔ ${esc(i.ph)}">
            <img src="${thumbUrl(i)}" alt=""><span>=</span><img src="${phoneThumbUrl(i)}" alt="" onerror="this.style.visibility='hidden'">
            <small>${esc(i.ph.split('/').pop())}</small></div>`).join('')}</div>
        <label class="row check" style="margin-top:12px"><input type="checkbox" id="delPhone" checked>
-       <span>Удалить и с телефона «${esc(S.find.device || 'телефон')}» — ${plural(onPhone, 'найденный снимок', 'найденных снимка', 'найденных снимков')} без автоматического удаления Live-видео и правок</span></label>
-       <p class="note">С телефона файлы удаляются безвозвратно (через провод нет «Недавно удалённых»), но их копии из облака останутся в Корзине Windows.</p>` : ''),
+       <span>Удалить и с телефона «${esc(S.find.device || 'телефон')}» — ${plural(onPhone, 'найденный файл', 'найденных файла', 'найденных файлов')}</span></label>
+       <p class="note">По USB удаляются только файлы, совпавшие по SHA‑1. Копии из облака останутся в Корзине Windows.</p>` : ''),
     'Удалить', true);
   if (!ok) return;
   const delPhone = !!(onPhone && $('#delPhone')?.checked);
@@ -1827,10 +1927,11 @@ async function emptyTrash() {
     ? `Удаляю ${plural(onPhone, 'файл', 'файла', 'файлов')} с телефона — не отключайте и не блокируйте его…`
     : 'Удаляю…'}`, false, 24 * 3600 * 1000);
   try {
-    const r = await api('/api/trash/empty', { phone: delPhone, ids: list.map(i => i.id), source: confirmedSource, token: selection.token });
+    const r = await api('/api/trash/empty', { ...request, phone: delPhone });
     S.undo = [];
-    toast(`Удалено: ${plural(r.removed, 'файл', 'файла', 'файлов')}, освобождено ${fmtSize(r.freed)}` +
-      (r.phone ? `<br>С телефона удалено: ${plural(r.phone.removed, 'файл', 'файла', 'файлов')}, освобождено ${fmtSize(r.phone.freed)}` : ''));
+    const usbResult = n => `После команды по USB не видны ${plural(n, 'файл', 'файла', 'файлов')}`;
+    toast((phone ? usbResult(r.removed) : `Удалено: ${plural(r.removed, 'файл', 'файла', 'файлов')}, освобождено ${fmtSize(r.freed)}`) +
+      (r.phone ? `<br>${usbResult(r.phone.removed)}` : ''));
     S.stats = null;
     if (r.errors?.length) toast('Не удалось удалить:<br>' + r.errors.slice(0, 5).map(esc).join('<br>'), true, 10000);
     if (r.phone?.errors?.length) toast('С телефона не удалось удалить:<br>' + r.phone.errors.slice(0, 5).map(esc).join('<br>'), true, 12000);
@@ -1844,13 +1945,20 @@ async function emptyTrash() {
 }
 
 async function phoneDialog() {
-  let devs = [], refs = { roots: [], journal: 0 };
-  toast('Ищу подключённые телефоны…', false, 1500);
+  const opened = confirmModal('Телефон', `
+    <button class="btn" id="phoneIOSFavorites">♥ Импортировать «Избранное» с iPhone</button>
+    <div id="phoneUSB"><p class="muted">Ищу подключённые телефоны…</p></div>`, 'Закрыть', false, false);
+  const usb = $('#phoneUSB');
+  $('#phoneIOSFavorites').onclick = () => { M.resolve(false); showIOSFavoritesQR(); };
+  let active = true;
+  opened.then(() => { active = false; });
+  let devs, refs;
   try {
     [devs, refs] = await Promise.all([api('/api/phones').then(r => r.devices), api('/api/refs')]);
-  } catch (e) { toast(esc(e.message), true); return; }
+  } catch (e) { if (active) usb.textContent = e.message; return; }
+  if (!active) return;
   const roots = refs.roots.filter(r => r.exists);
-  const html = (devs.length
+  usb.innerHTML = (devs.length
     ? `<div class="dev-list">${devs.map((d, i) => `<label><input type="radio" name="dev" value="${i}" ${i ? '' : 'checked'}> ${esc(d.name)}</label>`).join('')}</div>`
     : '<p>Телефон не найден. Подключите iPhone кабелем, разблокируйте его и нажмите «Доверять этому компьютеру». Потом откройте это окно снова.</p>') +
     `<p><b>С чем сверять</b> — папки облака, которые уже открывались в программе:</p>` +
@@ -1858,7 +1966,11 @@ async function phoneDialog() {
       ? `<div class="ref-list">${roots.map(r => `<label><input type="checkbox" value="${esc(r.root)}" checked><span title="${esc(r.root)}">${esc(r.root)}</span><small>${r.count}</small></label>`).join('')}</div>`
       : '<p class="note">Пока нет ни одной. Сначала откройте папку Яндекс Диска с фото («Открыть папку…») и дождитесь окончания сканирования — иначе сверять не с чем.</p>') +
     `<p class="note">В журнале удалений: ${refs.journal}. Снимки, которые уже есть в облаке (тот же размер и дата), с телефона не копируются. Список файлов iPhone читается долго — примерно 25–30 минут на 30 тысяч файлов. Держите телефон разблокированным и подключённым.</p>`;
-  if (!await confirmModal('Сверка телефона с облаком', html, devs.length ? 'Открыть телефон' : 'Закрыть') || !devs.length) return;
+  if (devs.length) {
+    $('#mOk').textContent = 'Открыть телефон';
+    $('#mCancel').classList.remove('hidden');
+  }
+  if (!await opened || !devs.length) return;
   const dev = devs[+($('#mBody input[name=dev]:checked')?.value || 0)];
   const sel = $$('#mBody .ref-list input:checked').map(x => x.value);
   try {
@@ -1951,7 +2063,8 @@ async function loadStats() {
 
 function statTotals(source) {
   const rows = (S.stats?.totals || []).filter(t => t.source === source);
-  return { cloud: rows.find(t => t.what === 'cloud'), phone: rows.find(t => t.what === 'phone') };
+  return { cloud: rows.find(t => t.what === 'cloud'), phone: rows.find(t => t.what === 'phone'),
+    ios: rows.find(t => t.what === 'ios_photos') };
 }
 
 const approx = t => (t?.estimated ? '≈ ' : '');
@@ -1959,8 +2072,8 @@ const approx = t => (t?.estimated ? '≈ ' : '');
 function statsCardHTML() {
   const st = S.stats;
   if (!st) return '<div class="stats-card" id="statsCard"></div>';
-  const { cloud, phone } = statTotals(st.source);
-  if (!cloud && !phone) {
+  const { cloud, phone, ios } = statTotals(st.source);
+  if (!cloud && !phone && !ios) {
     return `<div class="stats-card" id="statsCard"><span class="muted">Здесь будет видно, сколько места освобождено в этой папке и на телефоне.</span>
       ${st.totals.length ? '<button class="link" data-act="stats-more">Все папки</button>' : ''}</div>`;
   }
@@ -1969,6 +2082,8 @@ function statsCardHTML() {
   if (cloud) parts.push(block(S.source?.kind === 'folder' ? 'Освобождено в папке' : 'Освобождено', approx(cloud) + fmtSize(cloud.bytes),
     `${plural(cloud.files, 'файл', 'файла', 'файлов')} · ${plural(cloud.sessions, 'очистка', 'очистки', 'очисток')}`));
   if (phone) parts.push(block('Освобождено на телефоне', fmtSize(phone.bytes), `${plural(phone.files, 'файл', 'файла', 'файлов')}`));
+  if (ios) parts.push(block('Перемещено в «Удалены недавно»', plural(ios.files, 'объект', 'объекта', 'объектов'),
+    `${plural(ios.sessions, 'очистка', 'очистки', 'очисток')}`));
   if (cloud && st.folder_size != null) {
     const before = st.folder_size + cloud.bytes;
     // два знака после запятой: иначе «22 ГБ → 22 ГБ»
@@ -1981,29 +2096,31 @@ function statsCardHTML() {
 }
 
 async function statsModal() {
-  if (!S.stats) await loadStats();
+  await loadStats();
   const st = S.stats;
+  if (!st) return;
   const sources = [...new Set(st.totals.map(t => t.source))];
   const fdt = t => new Date(t * 1000).toLocaleString('ru-RU', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
   const folders = sources.map(src => {
-    const { cloud, phone } = statTotals(src);
+    const { cloud, phone, ios } = statTotals(src);
     const name = src.split(/[\\/]/).filter(Boolean).pop() || src;
     return `<tr${src === st.source ? ' class="cur"' : ''}><td title="${esc(src)}">${esc(name)}</td>
       <td>${cloud ? approx(cloud) + fmtSize(cloud.bytes) : '—'}</td><td>${cloud ? cloud.files : '—'}</td>
-      <td>${phone ? fmtSize(phone.bytes) : '—'}</td><td>${phone ? phone.files : '—'}</td></tr>`;
+      <td>${phone ? fmtSize(phone.bytes) : '—'}</td><td>${phone ? phone.files : '—'}</td><td>${ios ? ios.files : '—'}</td></tr>`;
   }).join('');
   const sum = (what, key) => st.totals.filter(t => t.what === what).reduce((a, t) => a + (t[key] || 0), 0);
-  const hist = st.history.map(h => `<tr><td>${fdt(h.at)}</td><td>${h.what === 'phone' ? 'телефон' + (h.device ? ` «${esc(h.device)}»` : '') : 'папка'}</td>
-      <td>${h.estimated ? '≈ ' : ''}${fmtSize(h.bytes)}</td><td>${h.files}</td></tr>`).join('');
+  const hist = st.history.map(h => `<tr><td>${fdt(h.at)}</td><td>${h.what === 'ios_photos' ? 'iPhone → «Удалены недавно»'
+    : h.what === 'phone' ? 'телефон' + (h.device ? ` «${esc(h.device)}»` : '') : 'папка'}</td>
+      <td>${h.what === 'ios_photos' ? '—' : (h.estimated ? '≈ ' : '') + fmtSize(h.bytes)}</td><td>${h.files}</td></tr>`).join('');
   const html = `
-    <table class="stats-table"><thead><tr><th>Папка</th><th>Освобождено</th><th>Файлов</th><th>С телефона</th><th>Файлов</th></tr></thead>
+    <table class="stats-table"><thead><tr><th>Папка</th><th>Освобождено</th><th>Файлов</th><th>С телефона</th><th>Файлов</th><th>«Удалены недавно» iPhone</th></tr></thead>
       <tbody>${folders}</tbody>
       <tfoot><tr><td>Всего</td><td>${fmtSize(sum('cloud', 'bytes'))}</td><td>${sum('cloud', 'files')}</td>
-        <td>${fmtSize(sum('phone', 'bytes'))}</td><td>${sum('phone', 'files')}</td></tr></tfoot></table>
+        <td>${fmtSize(sum('phone', 'bytes'))}</td><td>${sum('phone', 'files')}</td><td>${sum('ios_photos', 'files')}</td></tr></tfoot></table>
     ${hist ? `<h4 class="stats-h">История очисток: ${esc((st.source || '').split(/[\\/]/).filter(Boolean).pop() || '')}</h4>
       <div class="stats-hist"><table class="stats-table"><thead><tr><th>Когда</th><th>Откуда</th><th>Освобождено</th><th>Файлов</th></tr></thead><tbody>${hist}</tbody></table></div>` : ''}
     ${st.totals.some(t => t.estimated) ? '<p class="note">≈ — восстановлено из журнала удалений: без парных RAW и Live-видео, удаления с телефона тогда не учитывались.</p>' : ''}`;
-  await confirmModal('Сколько места освобождено', html, 'Закрыть', false, false);
+  await confirmModal('Статистика очисток', html, 'Закрыть', false, false);
 }
 
 let findTimer = null;
@@ -2919,34 +3036,73 @@ init();
 
 
 // Previously deleted files: separate from the current selection trash.
-const J = { open: false, source: null, data: null, date: '', filter: 'found', limit: 100, timer: null, selected: new Set() };
+const J = { open: false, source: null, data: null, date: '', filter: 'found', limit: 100, timer: null,
+  selected: new Set(), selectionToken: null, loadId: 0 };
 function journalBusy() {
   return J.data?.active && ['connect', 'list', 'verify', 'match', 'deleting'].includes(J.data?.status.phase);
+}
+function journalChoices(data = J.source === S.root ? J.data : null) {
+  return data?.active && data.status.phase === 'done' && data.status.token
+    ? data.items.filter(i => i.state === 'found') : [];
+}
+function syncJournalSelection(data) {
+  const found = journalChoices(data);
+  if (data.active && data.status.phase === 'done' && data.status.token && J.selectionToken !== data.status.token) {
+    J.selectionToken = data.status.token;
+    J.selected = new Set(found.map(i => i.id));
+  } else {
+    J.selected = new Set(found.filter(i => J.selected.has(i.id)).map(i => i.id));
+  }
+}
+function updateJournalSelectionControls() {
+  const total = journalChoices().length;
+  const count = $('#journalSelectedCount');
+  if (!count) return;
+  count.textContent = `Выбрано ${J.selected.size} из ${total}`;
+  $('#journalSelectAll').disabled = J.selected.size === total;
+  $('#journalClearSelection').disabled = !J.selected.size;
+  $('#journalDelete').disabled = !J.selected.size;
+  $('#journalIOSCheck').disabled = !J.selected.size;
+  $('#journalIOSDeleteList').disabled = !J.selected.size;
+  $('#journalIOSQR').disabled = !J.selected.size;
+}
+function selectJournalFiles(all) {
+  J.selected = new Set(all ? journalChoices().map(i => i.id) : []);
+  for (const input of $$('#journalPhone input[data-journal-id]')) {
+    input.checked = J.selected.has(+input.dataset.journalId);
+  }
+  updateJournalSelectionControls();
 }
 function journalPhoneHTML() {
   if (S.source?.kind !== 'folder') return '';
   const data = J.source === S.root ? J.data : null;
   const st = data?.status || { phase: 'idle' };
   const busy = data && journalBusy();
+  const searchDisabled = busy || findRunning() ? 'disabled' : '';
   const summary = `<summary>Повторная проверка ранее удалённых файлов на iPhone${busy ? ' · выполняется…' : ''}</summary>`;
   if (!J.open) return `<details id="journalPhone" class="journal-phone">${summary}</details>`;
   const items = data?.items || [];
+  const total = journalChoices(data).length;
+  const selected = J.selected.size;
   const visible = items.filter(i => i.state === J.filter);
-  const labels = { found: 'Найдены', not_found: 'Точное совпадение не найдено', unreadable: 'Ошибка чтения', unconfirmed: 'Удаление не подтверждено', deleted: 'Удалены', unchecked: 'Не проверены' };
+  const labels = { found: 'Найдены', not_found: 'Точное совпадение не найдено', unreadable: 'Ошибка чтения', unconfirmed: 'Удаление не подтверждено', deleted: 'Не видны по USB после удаления', version_removed: 'Одна версия осталась', unchecked: 'Не проверены' };
   const cards = visible.slice(0, J.limit).map(i => `<div class="pair">
     <div class="pair-imgs">
       <figure><img loading="lazy" src="/api/phone-journal/thumb/${i.id}" alt="Миниатюра из журнала"><figcaption>Ранее удалённый файл</figcaption></figure>
       ${i.path && data?.active ? `<figure><img loading="lazy" src="/api/phone-journal/thumb/${i.id}?phone=true" alt="Миниатюра iPhone"><figcaption>iPhone</figcaption></figure>` : ''}
     </div><div class="pair-meta"><b>${esc(i.name)}</b><div class="muted">${fmtSize(i.size)}${i.path ? '<br>' + esc(i.path) : ''}</div>
     <div>${esc(labels[i.state])}</div>${i.error ? `<p class="journal-error">${esc(i.error)}</p>` : ''}
-    ${i.state === 'found' && data?.active && st.phase === 'done' && !busy ? `<label><input type="checkbox" data-journal-id="${i.id}" ${J.selected.has(i.id) ? 'checked' : ''}> Выбрать для удаления с телефона</label>` : ''}</div></div>`).join('');
+    ${i.state === 'found' && total ? `<label><input type="checkbox" data-journal-id="${i.id}" ${J.selected.has(i.id) ? 'checked' : ''}> Выбрать для удаления с телефона</label>` : ''}</div></div>`).join('');
   return `<details id="journalPhone" class="journal-phone" open>
     ${summary}
     <p class="note">Поиск по журналу текущей папки. Восстанавливать файлы из Корзины Windows не нужно. Совпадение проверяется по содержимому; сам поиск ничего не удаляет.</p>
     <div class="journal-controls"><label>Дата съёмки <input type="date" id="journalDate" value="${esc(J.date)}" ${busy ? 'disabled' : ''}></label>
     <span class="muted">Без даты — весь журнал папки</span>
-    <button class="btn" data-act="journal-search" ${busy || findRunning() ? 'disabled' : ''}>${busy ? 'Выполняется…' : 'Найти ранее удалённые'}</button>
+    <button class="btn" data-act="journal-search" ${searchDisabled}>Найти ранее удалённые</button>
+    <button class="btn" data-act="journal-search-latest" ${searchDisabled}>Найти из последнего удаления</button>
+    <button class="btn ghost" data-act="journal-ios-file-handoff">Готовый JSON по QR</button>
     <button class="btn ghost" data-act="journal-history">История удаления с телефона</button></div>
+    ${st.journal_scope === 'latest' && st.deletion_batch_at != null ? `<p class="note">Последнее удаление · ${esc(new Date(st.deletion_batch_at * 1000).toLocaleString('ru-RU'))} · ${plural(st.deletion_batch_files, 'запись', 'записи', 'записей')} в журнале</p>` : ''}
     ${st.phase !== 'idle' ? `<p role="status">${busy ? '<span class="spin"></span> ' : ''}${esc(st.message || '')} ${st.total ? `${st.done || 0} / ${st.total}` : ''}
       ${st.checked != null ? ` · Проверено: ${st.checked}, найдено: ${st.found || 0}` : ''}</p>` : ''}
     ${st.skipped ? `<p class="note">Без сохранённого отпечатка: ${st.skipped}. Эти файлы не проверялись.</p>` : ''}
@@ -2957,9 +3113,17 @@ function journalPhoneHTML() {
       return n ? `<button data-act="journal-filter" data-v="${k}" class="${J.filter === k ? 'active' : ''}">${v} (${n})</button>` : '';
     }).join('')}</div>
     <p class="note">«Точное совпадение не найдено» не доказывает, что снимок удалён: на телефоне может быть другая версия или формат.</p>
+    ${total ? `<div class="journal-controls" aria-label="Выбор файлов для удаления">
+      <span class="muted" id="journalSelectedCount" role="status">Выбрано ${selected} из ${total}</span>
+      <button class="btn ghost" id="journalSelectAll" data-act="journal-select-all" ${selected === total ? 'disabled' : ''}>Выбрать все найденные</button>
+      <button class="btn ghost" id="journalClearSelection" data-act="journal-clear-selection" ${selected ? '' : 'disabled'}>Снять все отметки</button>
+    </div>` : ''}
     <div class="pairs">${cards}</div>
     ${visible.length > J.limit ? '<button class="btn" data-act="journal-more">Показать ещё 100</button>' : ''}
-    <button class="btn danger" data-act="journal-delete" ${busy || !data.active || st.phase !== 'done' ? 'disabled' : ''}>Удалить выбранные с телефона…</button>` : ''}
+    <button class="btn" id="journalIOSQR" data-act="journal-ios-handoff" ${total && selected ? '' : 'disabled'}>Открыть на iPhone по QR</button>
+    <button class="btn ghost" id="journalIOSDeleteList" data-act="journal-ios-deletion-list" ${total && selected ? '' : 'disabled'}>Скачать список для удаления через «Фото»</button>
+    <button class="btn ghost" id="journalIOSCheck" data-act="journal-ios-check" ${total && selected ? '' : 'disabled'}>Скачать список для сверки на iPhone</button>
+    <button class="btn ghost" id="journalDelete" data-act="journal-delete" ${total && selected ? '' : 'disabled'}>Удалить выбранные по USB…</button>` : ''}
   </details>`;
 }
 function refreshJournalPanel() {
@@ -2977,49 +3141,266 @@ document.addEventListener('change', e => {
   if (e.target.dataset.journalId) {
     const id = +e.target.dataset.journalId;
     if (e.target.checked) J.selected.add(id); else J.selected.delete(id);
+    updateJournalSelectionControls();
   }
 });
 async function loadJournalPhone() {
   clearTimeout(J.timer);
   const source = S.root;
-  if (J.source !== source) { J.source = source; J.data = null; J.selected.clear(); }
+  const loadId = ++J.loadId;
+  if (J.source !== source) { J.source = source; J.data = null; J.selected.clear(); J.selectionToken = null; }
   try {
     const data = await api('/api/phone-journal');
-    if (S.root !== source) return;
+    if (S.root !== source || loadId !== J.loadId) return;
     const wasDeleting = J.data?.status.phase === 'deleting';
     if (!J.data && data.status.date) J.date = data.status.date;
     J.data = data;
+    syncJournalSelection(data);
     if (wasDeleting && data.status.phase !== 'deleting') loadStats();
     if (data.items.some(i => i.state === 'unconfirmed')) J.filter = 'unconfirmed';
     refreshJournalPanel();
     if (journalBusy()) J.timer = setTimeout(loadJournalPhone, 1500);
   } catch (e) { toast('Не удалось получить состояние проверки: ' + esc(e.message), true); }
 }
-async function searchJournalPhone() {
+async function searchJournalPhone(latest = false) {
+  const source = S.root;
   J.date = $('#journalDate')?.value || '';
-  J.selected.clear(); J.filter = 'found'; J.limit = 100;
-  try { await api('/api/phone-journal/search', { date: J.date || null }); await loadJournalPhone(); }
+  try {
+    await api('/api/phone-journal/search', { date: latest ? null : J.date || null, latest });
+    if (S.root !== source) return;
+    J.filter = 'found'; J.limit = 100;
+    await loadJournalPhone();
+  }
   catch (e) { toast(esc(e.message), true); }
 }
-async function deleteJournalPhone() {
-  const chosen = (J.data?.items || []).filter(i => J.selected.has(i.id) && i.state === 'found');
-  if (!chosen.length) { toast('Выберите найденные файлы для удаления.'); return; }
-  const token = J.data.status.token;
-  if (!await confirmModal('Удалить выбранные файлы с iPhone?',
-    `<p>Будут удалены ${plural(chosen.length, 'файл', 'файла', 'файлов')}. С телефона удаление безвозвратное. Копии в Корзине Windows останутся.</p>
-    <ul>${chosen.map(i => `<li>${esc(i.name)} → ${esc(i.path)}</li>`).join('')}</ul>
-    <p>Удалятся только выбранные файлы, без автоматического удаления сопутствующих Live-видео и правок. Держите телефон подключённым и разблокированным.</p>`, 'Удалить с телефона', true)) return;
+function journalIOSRequest() {
+  const ids = journalChoices().filter(i => J.selected.has(i.id)).map(i => i.id);
+  return ids.length ? { ids, token: J.data.status.token } : null;
+}
+async function showIOSQR(handoff) {
+  await confirmModal('Открыть список на iPhone', `<div class="journal-qr">
+    <img src="${esc(handoff.qr)}" alt="QR-код со ссылкой на выбранный список">
+    ${handoff.count != null ? `<p>В списке ${plural(handoff.count, 'файл', 'файла', 'файлов')} из Корзины отбора.</p>` : ''}
+    <p>Отсканируйте камерой iPhone в той же локальной сети.</p>
+    <p class="muted">Ссылка действует ${Math.ceil(handoff.expires_in / 60)} мин.</p>
+  </div>`, 'Закрыть', false, false);
+  await loadStats();
+}
+async function showTrashIOSQR() {
+  const ids = S.items.filter(i => i.st === 2).map(i => i.id);
+  if (!ids.length) return showJournalIOSQR();
+  const source = S.root;
+  const progress = toast('<span class="spin"></span> Готовлю список для iPhone…', false, 24 * 3600 * 1000);
+  let handoff;
   try {
-    await api('/api/phone-journal/delete', { ids: chosen.map(i => i.id), token });
+    handoff = await api('/api/trash/ios-handoff', { source, ids });
+  } catch (e) { toast(esc(e.message), true); }
+  finally { progress.remove(); }
+  if (handoff && S.root === source) await showIOSQR(handoff);
+}
+
+async function showIOSFavoritesQR() {
+  try {
+    const handoff = await api('/api/phone/ios-favorites-qr', {});
+    const token = new URL(handoff.url).pathname.split('/').pop();
+    const opened = confirmModal('Избранное на iPhone', `<div class="journal-qr">
+      <img src="${esc(handoff.qr)}" alt="QR-код для импорта «Избранного»">
+      <p>Отсканируйте камерой iPhone в той же локальной сети и откройте команду.</p>
+      <p id="iosFavoritesProgress" role="status">Ожидаем запуска на iPhone.</p>
+      <p>Совпадения с медиатекой появятся с сердечком.</p>
+      <p><a id="iosFavoritesReport" href="/api/phone/ios-favorites" download class="hidden">Скачать полученный список</a></p>
+      <p class="muted">Ссылка действует ${Math.ceil(handoff.expires_in / 60)} мин.</p>
+    </div>`, 'Закрыть', false, false);
+    const progress = $('#iosFavoritesProgress');
+    let active = true;
+    let timer;
+    async function refreshProgress() {
+      try {
+        const status = await api(`/api/phone/ios-favorites-progress?token=${encodeURIComponent(token)}`);
+        if (!active) return;
+        if (status.total != null) {
+          const skipped = status.skipped ? ` Не прочитались ${status.skipped}.` : '';
+          progress.textContent = `Получены SHA‑1 для ${status.recorded} из ${status.total} фотографий.${skipped}`;
+        } else if (status.started) {
+          progress.textContent = 'iPhone получил ссылку и читает «Избранное».';
+        }
+        if (status.complete) {
+          $('#iosFavoritesReport').classList.remove('hidden');
+          scheduleIOSFavorites();
+          return;
+        }
+      } catch { /* Retry temporary connection failures while the QR is visible. */ }
+      if (active) timer = setTimeout(refreshProgress, 3000);
+    }
+    refreshProgress();
+    await opened;
+    active = false;
+    clearTimeout(timer);
+  } catch (e) { toast(esc(e.message), true); }
+}
+async function showJournalIOSQR(openFile = false) {
+  const request = openFile ? null : journalIOSRequest();
+  try {
+    let handoff;
+    if (request) {
+      handoff = await api('/api/phone-journal/ios-handoff', request);
+    } else {
+      const chooser = confirmModal('Список для iPhone', `<p>Выберите готовый JSON со списком удаления через «Фото».</p>
+        <input id="journalIOSFile" aria-label="Список удаления JSON" type="file" accept=".json,application/json">
+        <p class="muted">Чтобы составить новый список из журнала, откройте «Повторную проверку ранее удалённых файлов на iPhone» и отметьте найденные совпадения.</p>`,
+        'Показать QR');
+      const input = $('#journalIOSFile');
+      const submit = $('#mOk');
+      submit.disabled = true;
+      input.addEventListener('change', () => { submit.disabled = !input.files.length; });
+      const confirmed = await chooser;
+      submit.disabled = false;
+      if (!confirmed || !input.files.length) return;
+      let manifest;
+      try { manifest = JSON.parse(await input.files[0].text()); }
+      catch { throw new Error('Не удалось прочитать JSON. Выберите список удаления из Media Viewer.'); }
+      if (!['mediaviewer-ios-delete-v3', 'mediaviewer-ios-basket-v1', 'mediaviewer-ios-basket-v2'].includes(manifest?.format) || !manifest.windows?.length) {
+        throw new Error('Выберите JSON для удаления через «Фото», созданный Media Viewer.');
+      }
+      handoff = await api('/api/phone-journal/ios-handoff-file', manifest);
+    }
+    await showIOSQR(handoff);
+  } catch (e) { toast(esc(e.message), true); }
+}
+async function downloadJournalIOSList(forDeletion = false) {
+  const request = journalIOSRequest();
+  if (!request) return;
+  try {
+    const endpoint = forDeletion ? '/api/phone-journal/ios-deletion-list' : '/api/phone-journal/ios-check';
+    const manifest = await api(endpoint, request);
+    const blob = new Blob([JSON.stringify(manifest, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = forDeletion ? 'Media Viewer — список для удаления из Фото.json' : 'Media Viewer — сверка iPhone.json';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (e) { toast(esc(e.message), true); }
+}
+async function deleteJournalPhone() {
+  const chosen = journalChoices().filter(i => J.selected.has(i.id));
+  if (!chosen.length) { toast('Выберите найденные файлы для удаления.'); return; }
+  const request = { ids: chosen.map(i => i.id), token: J.data.status.token };
+  if (!await confirmModal('Удалить выбранные файлы с iPhone?',
+    `<p>Выбрано ${plural(chosen.length, 'совпадение', 'совпадения', 'совпадений')}. Копии в Корзине Windows останутся.</p>
+    <ul>${chosen.map(i => `<li>${esc(i.name)} → ${esc(i.path)}</li>`).join('')}</ul>` +
+    '<p>Держите телефон подключённым и разблокированным.</p>', 'Удалить с телефона', true)) return;
+  try {
+    await api('/api/phone-journal/delete', request);
     J.selected.clear(); S.stats = null; await loadJournalPhone();
   } catch (e) { toast(esc(e.message), true); }
 }
 async function journalPhoneHistory() {
   try {
     const rows = await api('/api/phone-journal/history');
-    const labels = { confirmed: 'Отсутствие файла подтверждено', unconfirmed: 'Удаление не подтверждено', pending: 'Операция не завершена; результат неизвестен' };
+    const labels = { confirmed: 'Не виден по USB после команды', unconfirmed: 'Удаление не подтверждено', pending: 'Операция не завершена; результат неизвестен', ios_recently_deleted: 'Из медиатеки iPhone в «Удалены недавно»' };
     await confirmModal('История удаления с телефона',
       '<p>Последние 500 попыток. Старые операции до появления пофайлового журнала сюда не входят.</p>' +
       (rows.length ? `<div class="stats-hist"><table class="stats-table"><thead><tr><th>Время</th><th>Файл</th><th>Результат</th></tr></thead><tbody>${rows.map(r => `<tr><td>${esc(new Date(r.at*1000).toLocaleString('ru-RU'))}</td><td>${esc(r.device)}<br>${esc(r.path)}</td><td>${esc(labels[r.status] || r.status)}${r.error ? '<br>' + esc(r.error) : ''}</td></tr>`).join('')}</tbody></table></div>` : '<p>Попыток удаления пока нет.</p>'), 'Закрыть', false, false);
   } catch (e) { toast(esc(e.message), true); }
 }
+
+function renderVideoFrames(it) {
+  const el = $('#vVideoFrames');
+  el.replaceChildren();
+  el.classList.toggle('hidden', it.k !== 'v');
+  if (it.k !== 'v') return;
+  for (let slot = 0; slot < 8; slot++) {
+    const at = (it.dur || 0) * (slot + 0.5) / 8;
+    const button = document.createElement('button');
+    button.className = 'video-frame';
+    button.title = 'Перейти к этому моменту';
+    const img = document.createElement('img');
+    img.loading = 'lazy';
+    img.alt = 'Кадр видео';
+    img.src = `/api/video-frame/${it.id}/${slot}`;
+    img.onerror = () => { img.remove(); button.title = 'Кадр недоступен'; };
+    const label = document.createElement('span');
+    label.textContent = `${Math.floor(at / 60)}:${String(Math.floor(at % 60)).padStart(2, '0')}`;
+    button.append(img, label);
+    button.onclick = () => {
+      const video = $('#vMedia video');
+      if (video && Number.isFinite(video.duration)) video.currentTime = Math.min(at, video.duration);
+    };
+    el.append(button);
+  }
+}
+
+// Only the hovered tile requests frames, one at a time. Reuse the viewer's
+// cached JPEGs so previews also work for codecs the browser cannot play.
+let videoHover = null;
+
+function stopVideoHover() {
+  const preview = videoHover;
+  videoHover = null;
+  if (!preview) return;
+  clearTimeout(preview.timer);
+  preview.controller.abort();
+  preview.image.remove();
+  preview.tile.classList.remove('video-previewing');
+  if (preview.url) URL.revokeObjectURL(preview.url);
+}
+
+function startVideoHover(tile) {
+  stopVideoHover();
+  const it = S.byId.get(+tile.dataset.id);
+  // Never trigger a phone download or cloud hydration just by hovering.
+  if (it?.k !== 'v' || it.cl || S.source?.kind !== 'folder' ||
+      !S.tools?.ffmpeg || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const container = $('.img', tile);
+  if (!container) return;
+  const preview = videoHover = {
+    tile, root: S.root, image: document.createElement('img'),
+    controller: new AbortController(), timer: null, url: null, slot: 0,
+  };
+  preview.image.className = 'video-hover-frame';
+  preview.image.alt = '';
+  const active = () => videoHover === preview && tile.isConnected &&
+    S.root === preview.root && tile.matches(':hover') && !document.hidden;
+  async function next() {
+    if (!active()) { if (videoHover === preview) stopVideoHover(); return; }
+    let url;
+    try {
+      const response = await fetch(`/api/video-frame/${it.id}/${preview.slot}?v=${encodeURIComponent(it.v)}`, {
+        signal: preview.controller.signal,
+      });
+      if (!response.ok) throw new Error('Frame unavailable');
+      url = URL.createObjectURL(await response.blob());
+      const image = new Image();
+      image.src = url;
+      await image.decode();
+      if (!active()) { URL.revokeObjectURL(url); if (videoHover === preview) stopVideoHover(); return; }
+      preview.image.src = url;
+      container.append(preview.image);
+      tile.classList.add('video-previewing');
+      if (preview.url) URL.revokeObjectURL(preview.url);
+      preview.url = url;
+      preview.slot = (preview.slot + 1) % 8;
+      preview.timer = setTimeout(next, 700);
+    } catch {
+      if (url) URL.revokeObjectURL(url);
+      if (videoHover === preview) stopVideoHover();
+    }
+  }
+  preview.timer = setTimeout(next, 450);
+}
+
+document.addEventListener('pointerover', e => {
+  if (e.pointerType !== 'mouse' || e.buttons) return;
+  const tile = e.target.closest('.tile[data-id]');
+  if (tile && !tile.contains(e.relatedTarget)) startVideoHover(tile);
+});
+document.addEventListener('pointerout', e => {
+  if (videoHover && videoHover.tile.contains(e.target) &&
+      !videoHover.tile.contains(e.relatedTarget)) stopVideoHover();
+});
+document.addEventListener('scroll', stopVideoHover, true);
+document.addEventListener('pointerdown', stopVideoHover, true);
+document.addEventListener('keydown', stopVideoHover, true);
+document.addEventListener('visibilitychange', stopVideoHover);
+window.addEventListener('blur', stopVideoHover);

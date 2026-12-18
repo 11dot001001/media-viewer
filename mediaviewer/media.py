@@ -7,6 +7,7 @@ import io
 import json
 import re
 import shutil
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -141,6 +142,32 @@ def _clean(v) -> str | None:
     return s or None
 
 
+def _exif_capture_time(exif, sub):
+    for value, subseconds, offset in (
+        (sub.get(36867), sub.get(37521), sub.get(36881)),  # DateTimeOriginal
+        (sub.get(36868), sub.get(37522), sub.get(36882)),  # DateTimeDigitized
+        (exif.get(306), sub.get(37520), sub.get(36880)),  # DateTime
+    ):
+        taken = parse_exif_datetime(value, subseconds)
+        if taken is not None:
+            return taken, _clean(offset)
+    return None, None
+
+
+def image_capture_timestamp_utc(path: Path) -> float | None:
+    """Return the image's absolute capture time when EXIF includes its offset."""
+    try:
+        with Image.open(path) as img:
+            exif = img.getexif()
+            taken, offset = _exif_capture_time(exif, exif.get_ifd(0x8769))
+        if taken is not None and offset:
+            wall_time = dt.datetime.fromtimestamp(taken, dt.UTC).replace(tzinfo=None)
+            return dt.datetime.fromisoformat(wall_time.isoformat() + offset).timestamp()
+    except (OSError, TypeError, ValueError, SyntaxError, IndexError, struct.error):
+        pass
+    return None
+
+
 def _gps(exif) -> tuple[float | None, float | None]:
     try:
         g = exif.get_ifd(0x8825)
@@ -190,9 +217,7 @@ def read_meta(img: Image.Image | None) -> dict:
             sub = ex.get_ifd(0x8769)
         except Exception:
             sub = {}
-        meta["ts"] = (parse_exif_datetime(sub.get(36867), sub.get(37521))
-                      or parse_exif_datetime(sub.get(36868), sub.get(37522))
-                      or parse_exif_datetime(ex.get(306), sub.get(37520)))
+        meta["ts"], _ = _exif_capture_time(ex, sub)
         comment = _clean(sub.get(37510)) or ""
         if "screenshot" in comment.lower():
             meta["screenshot_hint"] = True

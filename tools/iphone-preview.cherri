@@ -1,0 +1,58 @@
+// The control and calendar-day count are for the preview report only.
+const probeParams = getDictionary(probe)
+const dayFrom = getValue(probeParams, "dayFrom")
+const dayTo = getValue(probeParams, "dayTo")
+const dayStarts = getDates(dayFrom)
+const dayEnds = getDates(dayTo)
+const dayStart = getListItem(dayStarts, 1)
+const dayEnd = getListItem(dayEnds, 1)
+nothing()
+const photosOnDay = findPhotosByDate(dayStart, dayEnd)
+const dayPhotos = count(photosOnDay)
+
+const midnightText = getValue(probeParams, "controlDay")
+const midnights = getDates(midnightText)
+const controlMidnight = getListItem(midnights, 1)
+const controlOffsetFrom = getValue(probeParams, "controlFrom")
+const controlOffsetTo = getValue(probeParams, "controlTo")
+const controlStart = addSearchSeconds(controlMidnight, controlOffsetFrom)
+const controlEnd = addSearchSeconds(controlMidnight, controlOffsetTo)
+const controlNameValue = getValue(probeParams, "controlName")
+const controlName = text("{controlNameValue}")
+const controlSHA = getValue(probeParams, "controlSha1")
+nothing()
+const inControlWindow = findPhotosByDate(controlStart, controlEnd)
+const controlCandidates = count(inControlWindow)
+@controlWindowMatches = 0
+if controlCandidates > 0 && controlCandidates <= 40 {
+    for inControl in inControlWindow {
+        const controlCandidateHash = hash(@inControl, "SHA1")
+        const controlCandidateDigest = lowercase(controlCandidateHash)
+        if controlCandidateDigest == controlSHA {
+            @controlWindowMatches = @controlWindowMatches + 1
+        }
+    }
+}
+nothing()
+const namedControl = findPhotosByName(controlName)
+const namedCount = count(namedControl)
+@controlNameMatches = 0
+@controlSizeOnPhone = "—"
+const controlBytes = getValue(probeParams, "controlBytes")
+if namedCount > 0 && namedCount <= 40 {
+    for namedItem in namedControl {
+        const namedHash = hash(@namedItem, "SHA1")
+        const namedDigest = lowercase(namedHash)
+        if namedDigest == controlSHA {
+            @controlNameMatches = @controlNameMatches + 1
+            if controlBytes {
+                const controlMediaSize = getPhotoProperty(@namedItem, "File Size")
+                @controlSizeOnPhone = replaceText('[ \u00a0\u202f]', "", "{controlMediaSize.number}", true, true)
+            }
+        }
+    }
+}
+@windowReport = "{@windowReport}\nОбъектов за сутки съёмки корзины: {dayPhotos}\n\nКонтроль {controlName}\nВ окне по времени: {controlCandidates}, совпадений SHA‑1: {@controlWindowMatches}\nПо имени: {namedCount}, совпадений SHA‑1: {@controlNameMatches}"
+if controlBytes {
+    @windowReport = "{@windowReport}\nРазмер на iPhone · {@controlSizeOnPhone} байт\nРазмер выгрузки · {controlBytes} байт"
+}

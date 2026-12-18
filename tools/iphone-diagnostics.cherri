@@ -1,0 +1,191 @@
+#define name Media Viewer - Diagnostics
+
+#include 'actions/calendar'
+#include 'actions/crypto'
+#include 'actions/math'
+#include 'actions/text'
+#include 'actions/web'
+
+action 'filter.photos' findDiagnosticFavorites(bool favorites: 'MediaViewerFavorites')
+
+action 'filter.photos' findDiagnosticDay(variable start: 'MediaViewerStart', variable end: 'MediaViewerEnd')
+
+action 'filter.photos' findDiagnosticName(text name: 'WFContentItemFilter')
+
+action 'filter.photos' filterDiagnosticKind(variable photos: 'WFContentItemInputParameter', text mode: 'MediaViewerVideoMode')
+
+action 'properties.images' getDiagnosticProperty(variable photo: 'WFInput', text property: 'WFContentItemPropertyName')
+
+const endpoint = text("{ShortcutInput}")
+const isLAN = matchText('^http://(?:10(?:\.[0-9]{1,3}){3}|172\.(?:1[6-9]|2[0-9]|3[01])(?:\.[0-9]{1,3}){2}|192\.168(?:\.[0-9]{1,3}){2}):[1-9][0-9]{0,4}/iphone/[A-Za-z0-9_-]{32}/diagnostics$', endpoint)
+if !isLAN {
+    show("Откройте QR диагностики из Media Viewer.")
+    stop()
+}
+const input = downloadURL(endpoint)
+const config = getDictionary(input)
+const formatValue = getValue(config, "format")
+const format = text("{formatValue}")
+if format != "mediaviewer-ios-diagnostics-v1" {
+    show("Откройте новый QR диагностики из Media Viewer.")
+    stop()
+}
+const modeValue = getValue(config, "mode")
+const mode = text("{modeValue}")
+const sampleValue = getValue(config, "sample")
+const sampleNumbers = getNumbers(sampleValue)
+@sample = 16
+@sample = getListItem(sampleNumbers, 1)
+jsonRequest(endpoint, "POST", {"phase": "run.start", "count": "{@sample}", "extra": "0"})
+
+const controlNameValue = getValue(config, "controlName")
+const controlName = text("{controlNameValue}")
+if controlName {
+    const controlDigestValue = getValue(config, "controlSHA1")
+    const controlDigest = text("{controlDigestValue}")
+    jsonRequest(endpoint, "POST", {"phase": "control.find.start", "count": "0", "extra": "0"})
+    nothing()
+    const controls = findDiagnosticName(controlName)
+    const matchesByName = count(controls)
+    jsonRequest(endpoint, "POST", {"phase": "control.find.done", "count": "{matchesByName}", "extra": "0"})
+    if matchesByName > 0 && matchesByName <= 12 {
+        @controlEnd = 1
+        @controlEnd = matchesByName
+        const controlBatch = getListItems(controls, 1, @controlEnd)
+        jsonRequest(endpoint, "POST", {"phase": "control.batch.start", "count": "{matchesByName}", "extra": "0"})
+        const controlBatchHashes = hash(controlBatch, "SHA1")
+        const controlBatchCount = count(controlBatchHashes)
+        const controlBatchJoined = joinText(controlBatchHashes, "\n")
+        const controlBatchText = lowercase(controlBatchJoined)
+        const controlPattern = text("(?m)^{controlDigest}$")
+        const controlBatchHits = matchText(controlPattern, controlBatchText)
+        const controlBatchMatches = count(controlBatchHits)
+        jsonRequest(endpoint, "POST", {"phase": "control.batch.done", "count": "{controlBatchCount}", "extra": "{controlBatchMatches}"})
+        jsonRequest(endpoint, "POST", {"phase": "control.single.start", "count": "{matchesByName}", "extra": "0"})
+        @controlSingleHashes = list()
+        for controlPhoto in controlBatch {
+            const controlHash = hash(@controlPhoto, "SHA1")
+            rawAction("is.workflow.actions.appendvariable", {
+                "WFVariableName": "controlSingleHashes",
+                "WFInput": "${controlHash}"
+            })
+        }
+        const controlSingleCount = count(@controlSingleHashes)
+        const controlSingleJoined = joinText(@controlSingleHashes, "\n")
+        const controlSingleText = lowercase(controlSingleJoined)
+        const controlSingleHits = matchText(controlPattern, controlSingleText)
+        const controlSingleMatches = count(controlSingleHits)
+        jsonRequest(endpoint, "POST", {"phase": "control.single.done", "count": "{controlSingleCount}", "extra": "{controlSingleMatches}"})
+        @equalControls = 0
+        if controlBatchText == controlSingleText {
+            @equalControls = 1
+        }
+        @controlLookupHits = 0
+        const lookupText = text("|{controlDigest}|")
+        for controlOutput in controlBatchHashes {
+            const controlLower = lowercase(@controlOutput)
+            const lookupKey = text("|{controlLower}|")
+            if lookupText contains lookupKey {
+                @controlLookupHits = @controlLookupHits + 1
+            }
+        }
+        jsonRequest(endpoint, "POST", {"phase": "control.outputs", "count": "{@equalControls}", "extra": "{@controlLookupHits}"})
+    }
+}
+
+if mode == "both" {
+    const startText = getValue(config, "from")
+    const endText = getValue(config, "to")
+    const starts = getDates(startText)
+    const ends = getDates(endText)
+    const dayStart = getListItem(starts, 1)
+    const dayEnd = getListItem(ends, 1)
+    jsonRequest(endpoint, "POST", {"phase": "basket.find.start", "count": "0", "extra": "0"})
+    nothing()
+    const basketDay = findDiagnosticDay(dayStart, dayEnd)
+    const basketCount = count(basketDay)
+    jsonRequest(endpoint, "POST", {"phase": "basket.find.done", "count": "{basketCount}", "extra": "0"})
+    if basketCount > 0 {
+        jsonRequest(endpoint, "POST", {"phase": "basket.filter.start", "count": "{basketCount}", "extra": "0"})
+        const basketImages = filterDiagnosticKind(basketDay, "exclude")
+        const imageCount = count(basketImages)
+        jsonRequest(endpoint, "POST", {"phase": "basket.filter.done", "count": "{imageCount}", "extra": "0"})
+        if imageCount > 0 {
+            @basketLimit = @sample
+            if imageCount < @sample {
+                @basketLimit = imageCount
+            }
+            const basketSample = getListItems(basketImages, 1, @basketLimit)
+            const basketSampleCount = count(basketSample)
+            const sizesValue = getValue(config, "sizes")
+            const sizes = text("{sizesValue}")
+            @numericSizes = 0
+            @matchingSizes = 0
+            jsonRequest(endpoint, "POST", {"phase": "basket.size.start", "count": "{basketSampleCount}", "extra": "0"})
+            for measuredPhoto in basketSample {
+                const fileSize = getDiagnosticProperty(@measuredPhoto, "File Size")
+                const byteText = replaceText('[ \u00a0\u202f]', "", "{fileSize.number}", true, true)
+                const numeric = matchText('^[1-9][0-9]*$', byteText)
+                if numeric {
+                    @numericSizes = @numericSizes + 1
+                    const sizeKey = text("|{byteText}|")
+                    if sizes contains sizeKey {
+                        @matchingSizes = @matchingSizes + 1
+                    }
+                }
+            }
+            jsonRequest(endpoint, "POST", {"phase": "basket.size.done", "count": "{@numericSizes}", "extra": "{@matchingSizes}"})
+            @formattedDates = 0
+            jsonRequest(endpoint, "POST", {"phase": "basket.date.start", "count": "{basketSampleCount}", "extra": "0"})
+            for datedPhoto in basketSample {
+                const dateTaken = getDiagnosticProperty(@datedPhoto, "Date Taken")
+                if dateTaken {
+                    const formatted = formatDate("{dateTaken}", "Custom", "yyyyMMddHHmmxx")
+                    if formatted {
+                        @formattedDates = @formattedDates + 1
+                    }
+                }
+            }
+            jsonRequest(endpoint, "POST", {"phase": "basket.date.done", "count": "{@formattedDates}", "extra": "0"})
+            jsonRequest(endpoint, "POST", {"phase": "basket.hash.start", "count": "{basketSampleCount}", "extra": "0"})
+            const basketHashes = hash(basketSample, "SHA1")
+            const basketHashCount = count(basketHashes)
+            jsonRequest(endpoint, "POST", {"phase": "basket.hash.done", "count": "{basketHashCount}", "extra": "0"})
+        }
+    }
+}
+
+jsonRequest(endpoint, "POST", {"phase": "favorites.find.start", "count": "0", "extra": "0"})
+nothing()
+const favorites = findDiagnosticFavorites(true)
+const favoriteCount = count(favorites)
+jsonRequest(endpoint, "POST", {"phase": "favorites.find.done", "count": "{favoriteCount}", "extra": "0"})
+if favoriteCount > 0 {
+    @favoriteLimit = @sample
+    if favoriteCount < @sample {
+        @favoriteLimit = favoriteCount
+    }
+    const favoritesSample = getListItems(favorites, 1, @favoriteLimit)
+    jsonRequest(endpoint, "POST", {"phase": "favorites.hash.start", "count": "{@favoriteLimit}", "extra": "0"})
+    const favoritesHashes = hash(favoritesSample, "SHA1")
+    const favoritesHashCount = count(favoritesHashes)
+    jsonRequest(endpoint, "POST", {"phase": "favorites.hash.done", "count": "{favoritesHashCount}", "extra": "0"})
+    if favoritesHashCount != @favoriteLimit {
+        @singleLimit = 5
+        if @singleLimit > @favoriteLimit {
+            @singleLimit = @favoriteLimit
+        }
+        const singles = getListItems(favoritesSample, 1, @singleLimit)
+        @singleCount = 0
+        jsonRequest(endpoint, "POST", {"phase": "favorites.single.start", "count": "{@singleLimit}", "extra": "0"})
+        for oneFavorite in singles {
+            const favoriteHash = hash(@oneFavorite, "SHA1")
+            if favoriteHash {
+                @singleCount = @singleCount + 1
+            }
+        }
+        jsonRequest(endpoint, "POST", {"phase": "favorites.single.done", "count": "{@singleCount}", "extra": "0"})
+    }
+}
+jsonRequest(endpoint, "POST", {"phase": "run.done", "count": "0", "extra": "0"})
+show("Диагностика завершена. Media Viewer получил результаты.")

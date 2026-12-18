@@ -1,0 +1,15 @@
+#define name Media Viewer — проверка списка iPhone
+
+#include 'actions/documents'
+
+const expectedFormat = "mediaviewer-ios-check-v1"
+const useWindows = false
+@canReport = 0
+@rawManifest = selectFile()
+#include 'iphone-matching.cherri'
+
+const summary = text("В итоговом списке объектов: {ready}\n\n{@matchReport}")
+show(summary)
+if ready > 0 {
+    quicklook(@verifiedPhotos)
+}

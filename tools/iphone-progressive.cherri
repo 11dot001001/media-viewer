@@ -1,0 +1,161 @@
+// Each range has a stable index across stages and contains disjoint dates within its media type.
+const progressiveGroups = getValue(manifest, "search")
+const searchStarted = currentDate()
+@scannedCandidates = 0
+@dateCandidates = 0
+@queriedRanges = 0
+@catalogCandidates = 0
+@usesCatalog = 0
+@bulkHashing = 1
+@sizeCandidates = 0
+@unknownSizes = 0
+const fastSizeValue = getValue(manifest, "fastSizes")
+const fastSizes = text("{fastSizeValue}")
+@firstProbe = ""
+for progressiveGroup in progressiveGroups {
+    const progressiveSpec = getDictionary(@progressiveGroup)
+    const rawProgressiveKind = getValue(progressiveSpec, "kind")
+    const progressiveKind = text("{rawProgressiveKind}")
+    const groupDigests = getValue(progressiveSpec, "digests")
+    const stages = getValue(progressiveSpec, "stages")
+    const catalogValue = getValue(progressiveSpec, "catalog")
+    if catalogValue {
+        @usesCatalog = 1
+    }
+    @catalogDays = "|"
+    @catalogEntries = ""
+    @catalogPhotos = list()
+    @catalogPhotoIndex = 0
+    @catalogMatchIndex = 0
+    @pending = "|{groupDigests}|"
+    @searched = "|"
+    @rangeHits = ""
+    @rangePhotos = list()
+    @rangePhotoIndex = 0
+    @rangeMatchIndex = 0
+    for passSpec in stages {
+        if @pending != "|" {
+            const passParams = getDictionary(@passSpec)
+            const rawStageName = getValue(passParams, "pass")
+            const stageName = text("{rawStageName}")
+            const ranges = getValue(passParams, "queries")
+            for rangeSpec in ranges {
+                const rangeParams = getDictionary(@rangeSpec)
+                const rangeID = getValue(rangeParams, "id")
+                const rangeKey = text("|{rangeID}|")
+                if @searched !contains rangeKey {
+                    const required = getValue(rangeParams, "needed")
+                    const pendingPattern = text("[|](?:{required})[|]")
+                    const stillNeeded = matchText(pendingPattern, @pending)
+                    if stillNeeded {
+                        if catalogValue {
+                            #include 'iphone-catalog.cherri'
+                        } else {
+                            const utcDayValue = getValue(rangeParams, "utcDay")
+                            if utcDayValue {
+                                const utcMidnights = getDates(utcDayValue)
+                                const utcMidnight = getListItem(utcMidnights, 1)
+                                const lowerSeconds = getValue(rangeParams, "fromDaySecond")
+                                const upperSeconds = getValue(rangeParams, "throughDaySecond")
+                                const since = addSearchSeconds(utcMidnight, lowerSeconds)
+                                const until = addSearchSeconds(utcMidnight, upperSeconds)
+                                if @previewOnly == 1 && @firstProbe == "" {
+                                    @firstProbe = "Первое окно на iPhone · {since} — {until}\n\n"
+                                }
+                                nothing()
+                                @photosInRange = findPhotosByDate(since, until)
+                            } else {
+                                const lower = getValue(rangeParams, "from")
+                                const upper = getValue(rangeParams, "to")
+                                const lowerDates = getDates(lower)
+                                const upperDates = getDates(upper)
+                                const legacySince = getListItem(lowerDates, 1)
+                                const legacyUntil = getListItem(upperDates, 1)
+                                nothing()
+                                @photosInRange = findPhotosByDate(legacySince, legacyUntil)
+                            }
+                        }
+                        const rangeCount = count(@photosInRange)
+                        if @previewOnly == 1 {
+                            @dateCandidates = @dateCandidates + rangeCount
+                            @queriedRanges = @queriedRanges + 1
+                        }
+                        if rangeCount > 0 {
+                            @rangeCandidates = @photosInRange
+                            if !catalogValue {
+                                if progressiveKind == "image" {
+                                    @rangeCandidates = filterPhotosByKind(@photosInRange, "exclude")
+                                } else {
+                                    if progressiveKind == "video" {
+                                        @rangeCandidates = filterPhotosByKind(@photosInRange, "only")
+                                    }
+                                }
+                            }
+                            const candidatesInRange = count(@rangeCandidates)
+                            @scannedCandidates = @scannedCandidates + candidatesInRange
+                            if candidatesInRange > 0 {
+                                #include 'iphone-search-hashes.cherri'
+                            }
+                        }
+                        @searched = "{@searched}{rangeID}|"
+                    }
+                }
+            }
+            const targets = getValue(passParams, "targets")
+            for targetSpec in targets {
+                const targetParams = getDictionary(@targetSpec)
+                const targetDigest = getValue(targetParams, "sha1")
+                const targetName = getValue(targetParams, "name")
+                const targetKey = text("|{targetDigest}|")
+                if @pending contains targetKey {
+                    const allowedRanges = getValue(targetParams, "ranges")
+                    const hitPattern = text("(?m)^(?:{allowedRanges}):{targetDigest}:[0-9]+$")
+                    const rangeMatches = matchText(hitPattern, @rangeHits)
+                    const rangeMatchCount = count(rangeMatches)
+                    if rangeMatchCount > 0 {
+                        @pending = replaceText(targetKey, "|", @pending, true, false)
+                        if rangeMatchCount == 1 {
+                            const onlyHit = getListItem(rangeMatches, 1)
+                            const hitLine = text("{onlyHit}")
+                            const hitIndexText = replaceText('^.*:', "", hitLine, true, true)
+                            const hitNumbers = getNumbers(hitIndexText)
+                            @rangeMatchIndex = getListItem(hitNumbers, 1)
+                            const hitPhoto = getListItem(@rangePhotos, @rangeMatchIndex)
+                            rawAction("is.workflow.actions.appendvariable", {
+                                "WFVariableName": "verifiedPhotos",
+                                "WFInput": "${hitPhoto}"
+                            })
+                            @approvedCount = @approvedCount + 1
+                            @approvedHashes = "{@approvedHashes}{targetDigest}|"
+                            @matchReport = "{@matchReport}\n{targetName} · совпадение SHA‑1"
+                        } else {
+                            @matchReport = "{@matchReport}\n{targetName} · пропущен, совпадений SHA‑1 {rangeMatchCount}"
+                        }
+                    } else {
+                        if stageName == "final" {
+                            @matchReport = "{@matchReport}\n{targetName} · совпадений SHA‑1 нет"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+@windowReport = "Проверено по SHA‑1 после фильтра по типу: {@scannedCandidates}"
+if @previewOnly == 1 {
+    const searchFinished = currentDate()
+    const searchSeconds = secondsBetween("{searchStarted}", "{searchFinished}", "Seconds")
+    @windowReport = "Запросов по времени: {@queriedRanges}\nКандидатов до фильтра по типу: {@dateCandidates}\n{@windowReport}"
+    if @usesCatalog == 1 {
+        @windowReport = "Объектов в списке по дням: {@catalogCandidates}\n{@windowReport}"
+    }
+    if fastSizes {
+        @windowReport = "Кандидатов после отбора по размеру: {@sizeCandidates}\nБез точного размера: {@unknownSizes}\n{@windowReport}"
+    }
+    @windowReport = "Поиск занял {searchSeconds} с\n{@windowReport}"
+    const probe = getValue(manifest, "probe")
+    if probe {
+        #include 'iphone-preview.cherri'
+    }
+}
+@matchReport = "{@firstProbe}{@windowReport}\n\n{@matchReport}"

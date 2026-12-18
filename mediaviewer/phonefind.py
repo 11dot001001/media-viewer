@@ -17,24 +17,119 @@ from __future__ import annotations
 import datetime as dt
 import io
 import json
+import os
 import re
 import threading
 import traceback
 import uuid
 from bisect import bisect_left, bisect_right
+from collections import defaultdict
+from contextlib import closing
 
 import numpy as np
 from PIL import Image
 
-from . import matching
+from . import matching, media
+from .ios_search import compact_basket_manifest, ios_basket_manifest
 from .library import STATUS_REJECT
-from .phone import LIST_EXT, WpdDevice, companions, list_with_cache, phone_db, PHONE_IO_LOCK
+from .phone import LIST_EXT, WpdDevice, list_with_cache, phone_db, PHONE_IO_LOCK
 
 MONTH_DIR = re.compile(r"(\d{6})_")
 NEAR = 5  # с, окно первого прохода: дата на телефоне обычно совпадает с EXIF до секунды
 WIDE = 26 * 3600 + NEAR  # окно второго прохода — как в matching.dates_compatible
 SLACK = 2  # лишние позиции по краям окна — на случай мелких нарушений порядка
-COMPANION_SPAN = 8  # Live-видео и правки лежат рядом со снимком
+COMPANION_SPAN = 8  # Правка обычно лежит рядом с оригиналом.
+
+
+def iphone_photo_role(path: str) -> tuple[str, str, bool] | None:
+    folder, _, name = path.rpartition('/')
+    stem, ext = os.path.splitext(name.lower())
+    match = re.fullmatch(r'img_([eo]?)([0-9]+)', stem)
+    if match and media.media_kind(ext) == 'image':
+        return folder, match[2], match[1] == 'e'
+    return None
+
+
+def iphone_photo_pairs(files) -> dict[str, str]:
+    captures = defaultdict(list)
+    for path, taken in files:
+        role = iphone_photo_role(path)
+        if role:
+            captures[role[:2]].append((path, taken, role[2]))
+    paired = {}
+    for versions in captures.values():
+        if len(versions) != 2:
+            continue
+        (a, t1, edit1), (b, t2, edit2) = versions
+        if edit1 != edit2 and t1 is not None and t2 is not None and abs(t1 - t2) <= 2:
+            paired[a], paired[b] = b, a
+    return paired
+
+
+def ios_deletion_manifest(dated_captures):
+    """Group the journal's named searches by week."""
+    windows = {}
+    for capture, day in dated_captures:
+        anchor = day - dt.timedelta(days=day.weekday()) if day is not None else None
+        if anchor not in windows:
+            start = (anchor - dt.timedelta(days=2)).isoformat() + 'T00:00:00Z' if anchor is not None else ''
+            end = (anchor + dt.timedelta(days=9)).isoformat() + 'T00:00:00Z' if anchor is not None else ''
+            windows[anchor] = {'from': start, 'to': end, 'captures': []}
+        windows[anchor]['captures'].append(capture)
+    return {'format': 'mediaviewer-ios-delete-v3', 'windows': list(windows.values())}
+
+
+def ios_trash_manifest(library, ids, *, include_sizes=False, compact=False):
+    selection = library.trash_selection()
+    if not ids or set(ids) != set(selection['ids']):
+        raise RuntimeError('Отметки в Корзине отбора изменились. Обновите список и нажмите QR ещё раз')
+    with closing(library.connect()) as conn:
+        rows = conn.execute('''SELECT id, path, size, mtime, ts, ts_source FROM media
+                               WHERE parent_id IS NULL AND status=? ORDER BY id''', (STATUS_REJECT,)).fetchall()
+    if {r['id'] for r in rows} != set(selection['ids']):
+        raise RuntimeError('Отметки в Корзине отбора изменились. Нажмите QR ещё раз')
+    captures = {}
+    taken_utc = {}
+    exact_sizes = set()
+    sizes_by_digest = {}
+    for row in rows:
+        path = library.local_path(row['path'])
+        name = path.name
+        ts = row['ts']
+        instant = None
+        try:
+            before = path.stat()
+            if before.st_size != row['size'] or before.st_mtime != row['mtime']:
+                raise RuntimeError(f'Файл изменился после сканирования: {name}. Пересканируйте папку')
+            digest = library._sha1(path)
+            if ts is not None and row['ts_source'] == 'exif' and digest not in taken_utc:
+                if media.media_kind(path.suffix.lower()) == 'image':
+                    instant = media.image_capture_timestamp_utc(path)
+                if instant is None:
+                    wall_time = dt.datetime.fromtimestamp(ts, dt.UTC).replace(tzinfo=None)
+                    instant = wall_time.timestamp()
+            after = path.stat()
+        except OSError as e:
+            raise RuntimeError(f'Не удалось прочитать отмеченный файл: {name}') from e
+        if (after.st_ino, after.st_size, after.st_mtime_ns) != (before.st_ino, before.st_size, before.st_mtime_ns):
+            raise RuntimeError(f'Файл изменился во время чтения: {name}. Повторите операцию')
+        day = None if ts is None else dt.date(1970, 1, 1) + dt.timedelta(seconds=ts)
+        if digest not in captures or (captures[digest][1] is None and day is not None):
+            captures[digest] = ({'filenames': [name], 'sha1': [digest]}, day)
+        if include_sizes:
+            exact_sizes.add(before.st_size)
+        if compact:
+            sizes_by_digest[digest] = before.st_size
+        if instant is not None:
+            taken_utc[digest] = instant
+    if library.trash_selection()['token'] != selection['token']:
+        raise RuntimeError('Отметки в Корзине отбора изменились. Нажмите QR ещё раз')
+    if compact:
+        return compact_basket_manifest(list(captures.values()), taken_utc, sizes_by_digest)
+    manifest = ios_basket_manifest(captures.values(), taken_utc)
+    if include_sizes:
+        manifest['fastSizes'] = '|' + '|'.join(map(str, sorted(exact_sizes))) + '|'
+    return manifest
 
 
 class _SortedFolder:
@@ -98,6 +193,8 @@ class _SortedFolder:
 
 
 class PhoneFinder:
+    pair_for_ios_export = False
+
     def __init__(self, lib, data_dir, device_path: str | None = None, everywhere: bool = False, wide: bool = False):
         self.lib = lib
         self.everywhere = everywhere  # False — только папки месяцев, в которые попадают даты снимков
@@ -111,7 +208,7 @@ class PhoneFinder:
         self.mismatch: set[int] = set()  # размер и дата совпали, а содержимое — нет
         self.unreadable: set[int] = set()  # не удалось прочитать с телефона (обычно — он заблокирован)
         self.thumbs: dict[int, bytes] = {}  # id -> миниатюра, полученная с телефона
-        self.extra: dict[int, list[str]] = {}  # id -> Live-видео/правки на телефоне
+        self.extra: dict[int, list[str]] = {}  # id -> варианты имени снимка для экспорта в «Фото»
         self.verified_hashes = {}
         self._thread: threading.Thread | None = None
 
@@ -192,10 +289,10 @@ class PhoneFinder:
         for f in lst:
             if f[1]:
                 by_size.setdefault(f[1], []).append(f)
-        rels = [f[0] for f in lst]
+        partner_of = iphone_photo_pairs((f[0], f[3]) for f in lst).get if self.pair_for_ios_export else None
         items = self._items()
         acc = self._acc()
-        self._verify(items, lambda it: by_size.get(it["size"], []), lambda rel: companions(rel, rels), acc)
+        self._verify(items, lambda it: by_size.get(it["size"], []), partner_of, acc)
         self._publish(items, acc)
 
     def _search_by_date(self) -> bool:
@@ -238,16 +335,16 @@ class PhoneFinder:
                 return out
 
             def nearby(rel):
-                # соседи найденного снимка: среди них его Live-видео и правки
+                # Правка и оригинал обычно находятся рядом.
                 for sf in opened.values():
                     for p, r in list(sf.rows.items()):
                         if r and f"{sf.prefix}/{r['name']}" == rel:
                             sf.load(range(p - COMPANION_SPAN, p + COMPANION_SPAN + 1))
                             dev._ids.update(sf.loaded_ids())
-                            rels = [f[0] for q in range(p - COMPANION_SPAN, p + COMPANION_SPAN + 1)
-                                    if (f := sf.file(q))]
-                            return companions(rel, rels)
-                return []
+                            versions = [(f[0], f[3]) for q in range(p - COMPANION_SPAN, p + COMPANION_SPAN + 1)
+                                        if (f := sf.file(q))]
+                            return iphone_photo_pairs(versions).get(rel)
+                return None
 
             reads = lambda: sum(sf.reads for sf in opened.values())  # noqa: E731
             acc = self._acc()
@@ -262,7 +359,7 @@ class PhoneFinder:
                 for n, it in enumerate(todo, 1):
                     self._set(phase="list", done=n, total=len(todo), message=f"{label} (прочитано с телефона {reads()})")
                     cands = candidates(it, span, days)
-                    self._verify([it], lambda _, c=cands: c, nearby, acc)
+                    self._verify([it], lambda _, c=cands: c, nearby if self.pair_for_ios_export else None, acc)
                     if acc["broken"]:
                         break
             self._set(reads=reads())
@@ -273,7 +370,7 @@ class PhoneFinder:
     def _acc() -> dict:
         return {"found": {}, "extra": {}, "mismatch": set(), "thumbs": {}, "unreadable": set(), "broken": False, "hashes": {}}
 
-    def _verify(self, items, cands_of, companions_of, acc) -> None:
+    def _verify(self, items, cands_of, partner_of, acc) -> None:
         """Сверить кандидатов побайтно (SHA-1 всего файла на телефоне) и записать результат в acc."""
         conn = self.device._conn()
         found, mismatch, unreadable = acc["found"], acc["mismatch"], acc["unreadable"]
@@ -313,7 +410,9 @@ class PhoneFinder:
                 unreadable.discard(it["id"])
                 found[it["id"]] = f[0]
                 acc['hashes'][it['id']] = cloud_sha
-                acc["extra"][it["id"]] = []  # related names alone must never authorize deletion
+                partner = partner_of(f[0]) if partner_of else None
+                if partner:
+                    acc['extra'][it['id']] = [partner]
                 try:
                     acc["thumbs"][it["id"]] = self._oriented_thumb(conn.read_thumb(oid), self._reference_thumb(it["id"]))
                 except Exception:  # noqa: BLE001 — без миниатюры удаление всё равно защищено сверкой содержимого
@@ -355,17 +454,21 @@ class PhoneFinder:
         for i in ids:
             if self.found.get(i):
                 out.append(self.found[i])
-                out += self.extra.get(i, [])
         return out
 
 
 class JournalPhoneFinder(PhoneFinder):
     """Repeatable search of deleted originals; never restores or deletes local files."""
 
-    def __init__(self, lib, data_dir, date: str | None = None):
+    pair_for_ios_export = True
+
+    def __init__(self, lib, data_dir, date: str | None = None, *, latest: bool = False):
         super().__init__(lib, data_dir)
-        rows = [r for r in lib.journal.fingerprints()
-                if r['source'] == lib.title and (not date or r['name'].startswith(date))]
+        if latest:
+            rows = lib.journal.fingerprints(latest_source=lib.title)
+        else:
+            rows = [r for r in lib.journal.fingerprints()
+                    if r['source'] == lib.title and (not date or r['name'].startswith(date))]
         unique = {}
         self.skipped = sum(not r['sha1'] for r in rows)
         for r in rows:
@@ -377,6 +480,9 @@ class JournalPhoneFinder(PhoneFinder):
         self.deleted = set()
         self.delete_errors = {}
         self.status.update(skipped=self.skipped, date=date, candidates=len(self.rows), token=self.token)
+        if latest:
+            self.status.update(journal_scope='latest', deletion_batch_at=rows[0]['deleted_at'] if rows else None,
+                               deletion_batch_files=len(rows))
 
     def _items(self):
         return self.rows
@@ -395,7 +501,10 @@ class JournalPhoneFinder(PhoneFinder):
 
     def _run(self):
         if not self.rows:
-            self._set(phase='done', checked=0, found=0, message='Нет файлов с сохранённым отпечатком')
+            message = ('В журнале текущей папки нет записей об удалении'
+                       if self.status.get('journal_scope') == 'latest' and not self.status['deletion_batch_files']
+                       else 'Нет файлов с сохранённым отпечатком')
+            self._set(phase='done', checked=0, found=0, message=message)
         else:
             super()._run()
         self._save_report()
@@ -417,7 +526,7 @@ class JournalPhoneFinder(PhoneFinder):
         tmp.write_text(json.dumps(self.snapshot(), ensure_ascii=False, indent=2), encoding='utf-8')
         tmp.replace(path)
 
-    def delete_selected(self, ids):
+    def deletion_rows(self, ids):
         if self.running or self.status['phase'] != 'done':
             raise RuntimeError('Дождитесь успешного завершения поиска')
         chosen = set(ids)
@@ -425,7 +534,34 @@ class JournalPhoneFinder(PhoneFinder):
                  and r['id'] not in self.deleted and r['id'] not in self.delete_errors}
         if not chosen or not chosen <= valid:
             raise RuntimeError('Выберите найденные файлы; после ошибки нужен повторный поиск')
-        rows = [r for r in self.rows if r['id'] in chosen]
+        return [r for r in self.rows if r['id'] in chosen]
+
+    def ios_manifest(self, ids, *, for_deletion=False):
+        rows = self.deletion_rows(ids)
+        verified = {self.found[mid]: digest for mid, digest in self.verified_hashes.items()
+                    if self.found.get(mid)}
+        captures = {}
+        for r in rows:
+            path = self.found[r['id']]
+            paths = tuple(sorted({path, *self.extra.get(r['id'], [])}))
+            if not verified.get(path):
+                raise RuntimeError('Для выбранного файла нет проверенного отпечатка. Повторите поиск')
+            if paths in captures:
+                continue
+            capture = {
+                'filenames': [p.rsplit('/', 1)[-1] for p in paths],
+                'sha1': sorted({verified[p] for p in paths if p in verified}),
+            }
+            day = None
+            if r.get('ts') is not None and r.get('ts_source') not in (None, 'mtime'):
+                day = (dt.date(1970, 1, 1) + dt.timedelta(seconds=r['ts']))
+            captures[paths] = (capture, day)
+        if for_deletion:
+            return ios_deletion_manifest(captures.values())
+        return {'format': 'mediaviewer-ios-check-v1', 'captures': [capture for capture, _ in captures.values()]}
+
+    def delete_selected(self, ids):
+        rows = self.deletion_rows(ids)
         self._set(phase='deleting', done=0, total=len(rows), message='Проверка и удаление с телефона')
         self._thread = threading.Thread(target=self._delete_rows, args=(rows,), daemon=True)
         self._thread.start()
@@ -433,22 +569,28 @@ class JournalPhoneFinder(PhoneFinder):
     def _delete_rows(self, rows):
         with PHONE_IO_LOCK:
             self.device.broken = False
+            results = {}
+            removed_files = 0
             try:
                 for n, r in enumerate(rows, 1):
                     mid = r['id']
                     path = self.found[mid]
-                    result = self.device.delete([path], {path: r['sha1']})
-                    error = result.get(path, 'Результат удаления не получен')
+                    if path not in results:
+                        current = self.device.delete([path], {path: r['sha1']})
+                        results[path] = current.get(path, 'Результат удаления не получен')
+                        if results[path] is None:
+                            self.lib.journal.record_cleanup(self.lib.title, 'phone', 1, r['size'], self.device.name)
+                            removed_files += 1
+                    error = results[path]
                     if error:
                         self.delete_errors[mid] = error
                     else:
                         self.deleted.add(mid)
-                        self.lib.journal.record_cleanup(self.lib.title, 'phone', 1, r['size'], self.device.name)
-                    self._set(done=n, removed=len(self.deleted), errors=len(self.delete_errors))
+                    self._set(done=n, removed=removed_files, errors=len(self.delete_errors))
                     self._save_report()
                     if error:
                         break
-                self._set(phase='done', message='Удаление завершено' if not self.delete_errors else 'Удаление остановлено: есть неподтверждённый результат')
+                self._set(phase='done', message='Проверка по USB завершена' if not self.delete_errors else 'Удаление остановлено: есть неподтверждённый результат')
             except Exception as e:
                 self._set(phase='error', message=f'Удаление остановлено: {e}')
             finally:
